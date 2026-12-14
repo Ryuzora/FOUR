@@ -5,7 +5,7 @@
 [general]
 hotkey = "Alt+Space"           # Modifiers: Alt, Ctrl, Shift, Win + key
 start_on_login = false         # Adds/removes HKCU\...\Run\FOUR
-max_results = 8                # Visible rows in the result list
+max_results = 8                # Visible rows in the result viewport (scrolls if more match)
 hide_on_focus_loss = true
 update_repo = "Ryuzora/FOUR"   # GitHub "username/repo" for manual /update checks
 
@@ -13,18 +13,43 @@ update_repo = "Ryuzora/FOUR"   # GitHub "username/repo" for manual /update check
 width = 680                    # Logical pixels (auto-scaled per monitor DPI)
 position = "cursor_top_third"  # "cursor_top_third" | "primary_center" | "primary_top_third"
 
+[layout]
+top_offset_percent = 17        # Vertical distance from top of screen (5..50)
+search_bar_height = 60         # Height of the top input bar (logical px)
+row_height = 50                # Height of each result row (logical px)
+padding_x = 16                 # Horizontal inner padding
+icon_size = 28                 # App / Lucide icon size
+show_logo = true               # Show the FOUR clover logo in the search bar
+show_results_when_empty = false # Compact search bar when summoned; expands as you type (or press Down)
+show_footer = "auto"           # "auto" (only on toast/error) | "always" | "never"
+badge_style = "icons"          # "icons" (Lucide vector icons) | "text" | "none"
+animate_show = true            # Crisp ~80 ms fade-in when summoned (0 idle CPU)
+
 [theme]
-mode = "system"                # "system" | "dark" | "light"
+# Built-in presets: "emerald" | "dark" | "catppuccin" | "tokyonight" | "nord" | "rosepine" | "light" | "system"
+# Running `/theme <preset>` inside FOUR updates this automatically!
+mode = "emerald"
 backdrop = "mica"              # "mica" | "acrylic" | "solid"
 font_ui = "Segoe UI Variable"
 font_mono = "Cascadia Mono"
 font_size = 16
-accent = "system"              # "system" or hex like "#38BDF8"
-opacity = 0.86                 # Translucent surface alpha (0.4 .. 1.0)
+accent = "preset"              # "preset" | "system" (Windows accent) | "#10B981"
+opacity = 0.88                 # Surface alpha (0.40 .. 1.00) — lower lets Mica/Acrylic shine through
+
+[theme.colors]
+# Optional per-color hex overrides (#RRGGBB or #RRGGBBAA) applied on top of any preset:
+# bg = "#13161F"
+# bg_gradient = ["#141D1B", "#11141C"]   # 2-stop diagonal background gradient [top-left, bottom-right]
+# border = "#FFFFFF1F"
+# text = "#F4F6FB"
+# subtext = "#9AA3B8"
+# placeholder = "#757E94"
+# accent = "#10B981"
+# selection_bg = "#10B98126"
 
 [files]
 everything_instance = ""       # Leave empty for auto-detect (1.4 / 1.5 / 1.5a)
-max_file_results = 15
+max_file_results = 25
 
 [image]
 save_dir = "%USERPROFILE%\\Pictures\\FOUR"
@@ -33,11 +58,11 @@ ocr_max_dimension = 2048
 
 [search_engines]
 # Each entry becomes a `/command` (plus its aliases) — e.g. `/g rust`, `/yt lofi`
-google    = { aliases = ["g"],       name = "Google",           url = "https://www.google.com/search?q=%s" }
-youtube   = { aliases = ["yt"],      name = "YouTube",          url = "https://www.youtube.com/results?search_query=%s" }
-github    = { aliases = ["gh"],      name = "GitHub",           url = "https://github.com/search?q=%s" }
-wikipedia = { aliases = ["w", "wiki"], name = "Wikipedia",      url = "https://en.wikipedia.org/w/index.php?search=%s" }
-translate = { aliases = ["tr"],      name = "Google Translate", url = "https://translate.google.com/?sl=auto&tl=id&text=%s" }
+google    = { aliases = ["g"],         name = "Google",           url = "https://www.google.com/search?q=%s" }
+youtube   = { aliases = ["yt"],        name = "YouTube",          url = "https://www.youtube.com/results?search_query=%s" }
+github    = { aliases = ["gh"],        name = "GitHub",           url = "https://github.com/search?q=%s" }
+wikipedia = { aliases = ["w", "wiki"], name = "Wikipedia",        url = "https://en.wikipedia.org/w/index.php?search=%s" }
+translate = { aliases = ["tr"],        name = "Google Translate", url = "https://translate.google.com/?sl=auto&tl=id&text=%s" }
 
 [aliases]
 vsc = "Visual Studio Code"

@@ -1,4 +1,4 @@
-//! Config file loading, first-run creation, live-reload watching, and error recovery.
+//! Config file loading, first-run creation, theme persistence, live-reload watching, and error recovery.
 
 pub mod schema;
 
@@ -31,7 +31,7 @@ pub fn config_file_path() -> PathBuf {
 }
 
 /// Ensures `%APPDATA%\FOUR\config.toml` exists (writing the commented default on first run)
-/// and parses it. On syntax error, returns `Err(message)` so the caller can keep the last good config.
+/// and parses it. On syntax error, returns `(default, Some(err))` so the caller can show the banner.
 pub fn load_or_create() -> (FourConfig, Option<String>) {
     let path = config_file_path();
     if !path.exists() {
@@ -61,12 +61,76 @@ pub fn load_from_path(path: &Path) -> Result<FourConfig, String> {
 
 pub fn parse_toml(text: &str) -> Result<FourConfig, String> {
     let mut cfg: FourConfig = toml::from_str(text).map_err(|e| format!("config.toml: {e}"))?;
-    // Clamp critical UI values to safe ranges.
+    // Clamp critical UI/layout values to safe ranges.
     cfg.general.max_results = cfg.general.max_results.clamp(1, 16);
     cfg.window.width = cfg.window.width.clamp(420.0, 1400.0);
-    cfg.theme.opacity = cfg.theme.opacity.clamp(0.4, 1.0);
+    cfg.layout.top_offset_percent = cfg.layout.top_offset_percent.clamp(5, 55);
+    cfg.layout.search_bar_height = cfg.layout.search_bar_height.clamp(44.0, 90.0);
+    cfg.layout.row_height = cfg.layout.row_height.clamp(38.0, 80.0);
+    cfg.layout.padding_x = cfg.layout.padding_x.clamp(8.0, 36.0);
+    cfg.layout.icon_size = cfg.layout.icon_size.clamp(18.0, 44.0);
+    cfg.theme.opacity = cfg.theme.opacity.clamp(0.35, 1.0);
     cfg.theme.font_size = cfg.theme.font_size.clamp(11.0, 28.0);
     Ok(cfg)
+}
+
+/// Updates `mode = "..."` inside `[theme]` in `config.toml` while preserving all comments and user edits!
+pub fn persist_theme_mode(new_mode: &str) -> Result<(), String> {
+    let path = config_file_path();
+    if !path.exists() {
+        let _ = load_or_create();
+    }
+    let existing = fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_CONFIG_TOML.to_string());
+    let updated = update_theme_mode_in_toml(&existing, new_mode);
+    fs::write(&path, updated).map_err(|e| format!("Failed saving theme to config.toml: {e}"))
+}
+
+fn update_theme_mode_in_toml(toml_text: &str, new_mode: &str) -> String {
+    let mut in_theme_section = false;
+    let mut replaced = false;
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for line in toml_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_theme_section && !replaced {
+                out_lines.push(format!("mode = \"{new_mode}\""));
+                replaced = true;
+            }
+            in_theme_section = trimmed.eq_ignore_ascii_case("[theme]");
+            out_lines.push(line.to_string());
+            continue;
+        }
+
+        if in_theme_section && !replaced && !trimmed.starts_with('#') {
+            if let Some((key, rest)) = line.split_once('=') {
+                if key.trim() == "mode" {
+                    // Preserve any trailing inline comment if present.
+                    let comment_suffix = rest
+                        .find('#')
+                        .map(|idx| format!("  {}", &rest[idx..]))
+                        .unwrap_or_default();
+                    out_lines.push(format!("mode = \"{new_mode}\"{comment_suffix}"));
+                    replaced = true;
+                    continue;
+                }
+            }
+        }
+
+        out_lines.push(line.to_string());
+    }
+
+    if in_theme_section && !replaced {
+        out_lines.push(format!("mode = \"{new_mode}\""));
+    } else if !replaced {
+        out_lines.push(String::new());
+        out_lines.push("[theme]".to_string());
+        out_lines.push(format!("mode = \"{new_mode}\""));
+    }
+
+    let mut joined = out_lines.join("\n");
+    joined.push('\n');
+    joined
 }
 
 /// Starts a kernel `ReadDirectoryChangesW` watcher on `%APPDATA%\FOUR\` that posts
@@ -116,9 +180,14 @@ mod tests {
     fn default_embedded_config_parses_cleanly() {
         let cfg = parse_toml(DEFAULT_CONFIG_TOML).expect("default_config.toml must be valid TOML");
         assert_eq!(cfg.general.hotkey, "Alt+Space");
-        assert_eq!(cfg.theme.mode, "system");
+        assert_eq!(cfg.theme.mode, "emerald");
         assert_eq!(cfg.theme.backdrop, "mica");
-        assert_eq!(cfg.aliases.get("vsc").map(String::as_str), Some("Visual Studio Code"));
+        assert!(!cfg.layout.show_results_when_empty);
+        assert_eq!(cfg.layout.badge_style, "icons");
+        assert_eq!(
+            cfg.aliases.get("vsc").map(String::as_str),
+            Some("Visual Studio Code")
+        );
     }
 
     #[test]
@@ -128,8 +197,19 @@ mod tests {
     }
 
     #[test]
-    fn hex_rgb_parser_works() {
+    fn hex_rgb_and_rgba_parser_works() {
         assert_eq!(schema::parse_hex_rgb("#38BDF8"), Some((0x38, 0xBD, 0xF8)));
-        assert_eq!(schema::parse_hex_rgb("invalid"), None);
+        let c = schema::parse_hex_rgba("#10B98180").unwrap();
+        assert_eq!((c.r, c.g, c.b), (0x10, 0xB9, 0x81));
+        assert!((c.a - (128.0 / 255.0)).abs() < 0.01);
+        assert!(schema::parse_hex_rgb("invalid").is_none());
+    }
+
+    #[test]
+    fn theme_mode_updater_preserves_comments_and_sections() {
+        let updated = update_theme_mode_in_toml(DEFAULT_CONFIG_TOML, "catppuccin");
+        let parsed = parse_toml(&updated).unwrap();
+        assert_eq!(parsed.theme.mode, "catppuccin");
+        assert!(updated.contains("# FOUR Launcher Configuration"));
     }
 }

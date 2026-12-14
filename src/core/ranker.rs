@@ -3,8 +3,8 @@
 //! Formula:
 //!   Score = S_match + B_alias + B_initials + B_prefix + B_learned + B_frecency
 //!
-//! Uses `nucleo-matcher` (fzf-style fuzzy matching) with a `strsim` Damerau-Levenshtein
-//! typo-tolerant fallback when fuzzy matching finds fewer than 3 hits.
+//! Also returns exact UTF-16 character indices matched by `nucleo-matcher` so the
+//! Direct2D/DirectWrite renderer can highlight matched letters in result titles.
 
 #![forbid(unsafe_code)]
 
@@ -18,41 +18,34 @@ use strsim::normalized_damerau_levenshtein;
 /// A single indexed Windows application (Win32 Start Menu shortcut or UWP/Store app).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppEntry {
-    /// Stable identifier (e.g. "app:visual studio code").
     pub id: String,
-    /// Human-readable display name (e.g. "Visual Studio Code").
     pub name: String,
-    /// Launch target: either a `.lnk`/`.exe` path or a `shell:AppsFolder\<AUMID>` URI.
     pub launch_target: String,
-    /// Optional filesystem path to `.lnk`/`.exe` (used for Shift+Enter "Open containing folder").
     pub file_path: Option<String>,
-    /// Optional `FOLDERID_AppsFolder` parsing ID (used for crisp UWP/Win32 icon extraction).
     pub apps_folder_id: Option<String>,
-    /// True if this is a Microsoft Store / UWP packaged app.
     pub is_uwp: bool,
 }
 
 /// Optional frecency & learned-picks context passed into the ranker.
 #[derive(Default, Debug)]
 pub struct RankSignals {
-    /// Custom user aliases: lowercase alias -> target app name substring (e.g. "ae" -> "After Effects").
     pub aliases: HashMap<String, String>,
-    /// Per-item usage stats: item_id -> (launch_count, days_since_last_use).
     pub frecency: HashMap<String, (u32, f64)>,
-    /// Learned picks: lowercase query -> (item_id -> pick_count).
     pub learned: HashMap<String, HashMap<String, u32>>,
 }
 
-/// A scored app match returned by `AppRanker`.
+/// A scored app match returned by `AppRanker`, including matched UTF-16 character indices.
 #[derive(Clone, Debug)]
 pub struct ScoredApp<'a> {
     pub app: &'a AppEntry,
     pub score: i64,
+    pub match_indices: Vec<u32>,
 }
 
 pub struct AppRanker {
     matcher: Matcher,
     utf32_buf: Vec<char>,
+    indices_buf: Vec<u32>,
 }
 
 impl Default for AppRanker {
@@ -60,6 +53,7 @@ impl Default for AppRanker {
         Self {
             matcher: Matcher::new(Config::DEFAULT),
             utf32_buf: Vec::with_capacity(128),
+            indices_buf: Vec::with_capacity(32),
         }
     }
 }
@@ -75,12 +69,12 @@ impl AppRanker {
     ) -> Vec<ScoredApp<'a>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
-            // When query is empty, sort by frecency (most frequently/recently used first), then name.
             let mut items: Vec<ScoredApp<'a>> = apps
                 .iter()
                 .map(|app| ScoredApp {
                     app,
                     score: frecency_bonus(&app.id, signals),
+                    match_indices: Vec::new(),
                 })
                 .collect();
             items.sort_by(|a, b| {
@@ -102,8 +96,11 @@ impl AppRanker {
             let a_bonus = alias_bonus(&q_lower, &name_lower, signals);
 
             self.utf32_buf.clear();
+            self.indices_buf.clear();
             let haystack = Utf32Str::new(&app.name, &mut self.utf32_buf);
-            let fuzzy = pattern.score(haystack, &mut self.matcher).map(i64::from);
+            let fuzzy = pattern
+                .indices(haystack, &mut self.matcher, &mut self.indices_buf)
+                .map(i64::from);
 
             let initials = extract_initials(&app.name);
             let i_bonus = if initials == q_lower {
@@ -127,8 +124,16 @@ impl AppRanker {
             let l_bonus = learned_bonus(&q_lower, &app.id, signals);
             let f_bonus = frecency_bonus(&app.id, signals);
 
+            self.indices_buf.sort_unstable();
+            self.indices_buf.dedup();
+            let utf16_indices = char_indices_to_utf16(&app.name, &self.indices_buf);
+
             let total = base_match + a_bonus + i_bonus + p_bonus + l_bonus + f_bonus;
-            scored.push(ScoredApp { app, score: total });
+            scored.push(ScoredApp {
+                app,
+                score: total,
+                match_indices: utf16_indices,
+            });
         }
 
         // Typo-tolerant fallback: only runs if fuzzy matching found fewer than 3 hits.
@@ -145,6 +150,7 @@ impl AppRanker {
                     scored.push(ScoredApp {
                         app,
                         score: typo_score + l_bonus + f_bonus,
+                        match_indices: Vec::new(),
                     });
                 }
             }
@@ -161,8 +167,52 @@ impl AppRanker {
     }
 }
 
+/// Converts Unicode scalar (`char`) indices into UTF-16 code-unit offsets for DirectWrite.
+pub fn char_indices_to_utf16(text: &str, char_indices: &[u32]) -> Vec<u32> {
+    if char_indices.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(char_indices.len());
+    let mut target_iter = char_indices.iter().copied().peekable();
+    let mut utf16_pos = 0u32;
+
+    for (char_idx, ch) in text.chars().enumerate() {
+        let len16 = ch.len_utf16() as u32;
+        if target_iter.peek() == Some(&(char_idx as u32)) {
+            target_iter.next();
+            for offset in 0..len16 {
+                out.push(utf16_pos + offset);
+            }
+            if target_iter.peek().is_none() {
+                break;
+            }
+        }
+        utf16_pos += len16;
+    }
+    out
+}
+
+/// Computes simple substring UTF-16 match indices (used for `/commands`, files, and processes).
+pub fn substring_utf16_indices(title: &str, needle: &str) -> Vec<u32> {
+    let n = needle.trim();
+    if n.is_empty() {
+        return Vec::new();
+    }
+    let t_low = title.to_ascii_lowercase();
+    let n_low = n.to_ascii_lowercase();
+    let Some(byte_start) = t_low.find(&n_low) else {
+        return Vec::new();
+    };
+    let byte_end = (byte_start + n_low.len()).min(title.len());
+    if !title.is_char_boundary(byte_start) || !title.is_char_boundary(byte_end) {
+        return Vec::new();
+    }
+    let start_u16 = title[..byte_start].encode_utf16().count() as u32;
+    let len_u16 = title[byte_start..byte_end].encode_utf16().count() as u32;
+    (start_u16..start_u16 + len_u16).collect()
+}
+
 /// Extracts lowercase initials from spaces, punctuation, and CamelCase boundaries.
-/// Examples: "Visual Studio Code" -> "vsc", "PowerToys" -> "pt".
 pub fn extract_initials(name: &str) -> String {
     let mut out = String::new();
     let mut prev_is_sep = true;
@@ -247,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn worked_example_vsc_initials_and_frecency() {
+    fn worked_example_vsc_initials_frecency_and_match_indices() {
         let apps = vec![
             mock_app("app:converter", "Video Studio Converter"),
             mock_app("app:vscode", "Visual Studio Code"),
@@ -258,6 +308,8 @@ mod tests {
         let mut ranker = AppRanker::default();
         let res = ranker.search("vsc", &apps, &signals, 8);
         assert_eq!(res[0].app.id, "app:vscode");
+        // 'V' (0), 'S' (7), 'C' (14) in "Visual Studio Code"
+        assert_eq!(res[0].match_indices, vec![0, 7, 14]);
     }
 
     #[test]
@@ -318,7 +370,6 @@ mod tests {
         let res = ranker.search("app 42", &apps, &signals, 8);
         let elapsed = t0.elapsed();
         assert!(!res.is_empty());
-        // Debug builds are unoptimized; release runs well under 1 ms.
         assert!(elapsed.as_millis() < 50, "Search took {:?}", elapsed);
     }
 }

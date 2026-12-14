@@ -4,29 +4,48 @@
 
 use crate::config::FourConfig;
 use crate::core::frecency::FrecencyStore;
-use crate::core::ranker::{AppEntry, AppRanker, RankSignals};
-use crate::core::router::{Route, SearchEngine, ShellKind, detect_url, detect_windows_path, route_input};
+use crate::core::ranker::{AppEntry, AppRanker, RankSignals, substring_utf16_indices};
+use crate::core::router::{
+    Route, SearchEngine, ShellKind, detect_url, detect_windows_path, route_input,
+};
 use crate::core::{Action, IconRef, MediaAction, ResultItem};
 use crate::input::TextInput;
 use crate::providers::files::FileSearchState;
 use crate::providers::image_ops::AttachedImage;
 use crate::providers::{calc, commands};
 
-/// Multi-line inline card used for `/help [topic]` and `Shift+Enter` shell output.
+const MAX_STORED_RESULTS: usize = 64;
+
+/// Multi-line scrollable inline card used for `/help [topic]`, `> cmd` output, and `/ocr`.
 #[derive(Clone, Debug)]
 pub struct OutputPanel {
     pub title: String,
     pub body: String,
+    pub scroll_line: usize,
 }
 
-/// Lightweight process summary supplied by Win32 only while `kill ` mode is active.
+impl OutputPanel {
+    pub fn new(title: String, body: String) -> Self {
+        Self {
+            title,
+            body,
+            scroll_line: 0,
+        }
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.body.lines().count().max(1)
+    }
+}
+
+/// Lightweight process summary supplied by Win32 only while `/kill` mode is active.
 #[derive(Clone, Debug)]
 pub struct KillCandidate {
     pub pid: u32,
     pub name: String,
 }
 
-/// Pure-Rust view of an active Windows media session for the `m ` Now Playing card.
+/// Pure-Rust view of an active Windows media session for the `/m` Now Playing card.
 #[derive(Clone, Debug)]
 pub struct MediaCardSession {
     pub index: usize,
@@ -40,10 +59,13 @@ pub struct MediaCardSession {
 pub struct AppState {
     pub input: TextInput,
     pub selected_index: usize,
+    pub scroll_offset: usize,
     pub results: Vec<ResultItem>,
     pub output_panel: Option<OutputPanel>,
     pub visible: bool,
     pub caret_visible: bool,
+    pub fade_alpha: f32,
+    pub browsing_empty: bool,
     pub status_message: Option<String>,
     pub config_error: Option<String>,
     pub config: FourConfig,
@@ -77,10 +99,13 @@ impl Default for AppState {
         Self {
             input: TextInput::default(),
             selected_index: 0,
+            scroll_offset: 0,
             results: Vec::new(),
             output_panel: None,
             visible: false,
             caret_visible: true,
+            fade_alpha: 1.0,
+            browsing_empty: false,
             status_message: None,
             config_error: None,
             config: FourConfig::default(),
@@ -112,6 +137,16 @@ impl AppState {
         self.config.general.max_results.clamp(1, 16)
     }
 
+    /// Returns the currently visible slice of results in the scroll viewport.
+    pub fn visible_results(&self) -> &[ResultItem] {
+        if self.results.is_empty() {
+            return &[];
+        }
+        let start = self.scroll_offset.min(self.results.len() - 1);
+        let end = (start + self.max_results()).min(self.results.len());
+        &self.results[start..end]
+    }
+
     pub fn record_selected_launch(&mut self, item_id: &str) {
         if !item_id.starts_with("app:") {
             return;
@@ -140,17 +175,17 @@ impl AppState {
         }
     }
 
-    pub fn active_file_query(&self) -> Option<String> {
-        match route_input(self.input.text(), &self.engines) {
-            Route::Files { query } if !query.is_empty() => Some(query),
-            _ => None,
-        }
-    }
-
     pub fn set_media_sessions(&mut self, sessions: Vec<MediaCardSession>) {
         self.media_sessions = Some(sessions);
         if self.visible {
             self.refresh_results();
+        }
+    }
+
+    pub fn active_file_query(&self) -> Option<String> {
+        match route_input(self.input.text(), &self.engines) {
+            Route::Files { query } if !query.is_empty() => Some(query),
+            _ => None,
         }
     }
 
@@ -171,6 +206,7 @@ impl AppState {
     pub fn set_attached_image(&mut self, img: Option<AttachedImage>) {
         self.attached_image = img;
         self.selected_index = 0;
+        self.scroll_offset = 0;
         self.output_panel = None;
         self.refresh_results();
     }
@@ -178,6 +214,14 @@ impl AppState {
     pub fn on_show(&mut self) {
         self.visible = true;
         self.caret_visible = true;
+        self.fade_alpha = if self.config.layout.animate_show {
+            0.22
+        } else {
+            1.0
+        };
+        if self.input.text().is_empty() {
+            self.browsing_empty = false;
+        }
         self.status_message = None;
         self.processes.clear();
         self.media_sessions = None;
@@ -185,9 +229,9 @@ impl AppState {
     }
 
     pub fn on_hide(&mut self) {
-        // Preserve input text, attached image, and output panel across hide/show
-        // (only release transient OS snapshots like processes/media).
         self.visible = false;
+        self.fade_alpha = 1.0;
+        self.browsing_empty = false;
         self.status_message = None;
         self.processes.clear();
         self.file_state = FileSearchState::Idle;
@@ -200,12 +244,16 @@ impl AppState {
         self.attached_image = None;
         self.output_panel = None;
         self.selected_index = 0;
+        self.scroll_offset = 0;
+        self.browsing_empty = false;
         self.status_message = None;
     }
 
     pub fn on_input_changed(&mut self) {
         self.caret_visible = true;
         self.selected_index = 0;
+        self.scroll_offset = 0;
+        self.browsing_empty = false;
         self.status_message = None;
         self.output_panel = None;
         let route = route_input(self.input.text(), &self.engines);
@@ -237,6 +285,10 @@ impl AppState {
     }
 
     pub fn move_selection_up(&mut self) {
+        if let Some(ref mut panel) = self.output_panel {
+            panel.scroll_line = panel.scroll_line.saturating_sub(1);
+            return;
+        }
         if self.results.is_empty() {
             return;
         }
@@ -245,13 +297,96 @@ impl AppState {
         } else {
             self.selected_index -= 1;
         }
+        self.keep_selection_in_viewport();
     }
 
     pub fn move_selection_down(&mut self) {
+        if let Some(ref mut panel) = self.output_panel {
+            let max_scroll = panel.line_count().saturating_sub(4);
+            panel.scroll_line = (panel.scroll_line + 1).min(max_scroll);
+            return;
+        }
+        // Pressing Down on a compact empty search bar expands your top frecency apps!
+        if self.results.is_empty()
+            && self.input.text().trim().is_empty()
+            && self.attached_image.is_none()
+            && !self.browsing_empty
+        {
+            self.browsing_empty = true;
+            self.refresh_results();
+            return;
+        }
         if self.results.is_empty() {
             return;
         }
         self.selected_index = (self.selected_index + 1) % self.results.len();
+        self.keep_selection_in_viewport();
+    }
+
+    /// Mouse-wheel scrolling for either the open OutputPanel or the result list viewport.
+    pub fn scroll_by(&mut self, lines_down: i32) -> bool {
+        if let Some(ref mut panel) = self.output_panel {
+            let max_scroll = panel.line_count().saturating_sub(4);
+            let next = if lines_down > 0 {
+                (panel.scroll_line + lines_down as usize).min(max_scroll)
+            } else {
+                panel.scroll_line.saturating_sub((-lines_down) as usize)
+            };
+            if next != panel.scroll_line {
+                panel.scroll_line = next;
+                return true;
+            }
+            return false;
+        }
+
+        let vis = self.max_results();
+        if self.results.len() <= vis {
+            return false;
+        }
+        let max_offset = self.results.len() - vis;
+        let next = if lines_down > 0 {
+            (self.scroll_offset + lines_down as usize).min(max_offset)
+        } else {
+            self.scroll_offset.saturating_sub((-lines_down) as usize)
+        };
+        if next != self.scroll_offset {
+            self.scroll_offset = next;
+            if self.selected_index < self.scroll_offset {
+                self.selected_index = self.scroll_offset;
+            } else if self.selected_index >= self.scroll_offset + vis {
+                self.selected_index = self.scroll_offset + vis - 1;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Selects a visible row index (`0..visible_results().len()`). Returns `true` if changed.
+    pub fn select_visible_row(&mut self, visible_row: usize) -> bool {
+        let abs = self.scroll_offset + visible_row;
+        if abs < self.results.len() && abs != self.selected_index {
+            self.selected_index = abs;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn keep_selection_in_viewport(&mut self) {
+        let vis = self.max_results();
+        if self.results.is_empty() {
+            self.scroll_offset = 0;
+            return;
+        }
+        if self.selected_index < self.scroll_offset {
+            self.scroll_offset = self.selected_index;
+        } else if self.selected_index >= self.scroll_offset + vis {
+            self.scroll_offset = self.selected_index + 1 - vis;
+        }
+        let max_offset = self.results.len().saturating_sub(vis);
+        if self.scroll_offset > max_offset {
+            self.scroll_offset = max_offset;
+        }
     }
 
     pub fn selected_result(&self) -> Option<&ResultItem> {
@@ -273,13 +408,22 @@ impl AppState {
                             .unwrap_or(false)
                     })
                     .collect();
-                cmds.truncate(self.max_results());
+                cmds.truncate(MAX_STORED_RESULTS);
                 self.results = cmds;
-                if self.selected_index >= self.results.len() {
-                    self.selected_index = 0;
-                }
+                self.clamp_selection();
                 return;
             }
+        }
+
+        // Compact floating search bar when summoned empty (unless user configured show_results_when_empty or pressed Down).
+        if self.input.text().trim().is_empty()
+            && !self.config.layout.show_results_when_empty
+            && !self.browsing_empty
+        {
+            self.results.clear();
+            self.selected_index = 0;
+            self.scroll_offset = 0;
+            return;
         }
 
         let route = route_input(self.input.text(), &self.engines);
@@ -292,7 +436,7 @@ impl AppState {
             Route::AdminApps { query } => self.build_app_results(&query, true),
             Route::Command { raw } => {
                 let mut cmds = commands::query_commands(&raw, &self.engines);
-                cmds.truncate(self.max_results());
+                cmds.truncate(MAX_STORED_RESULTS);
                 cmds
             }
             Route::Calc { expr } => self.build_calc_results(&expr),
@@ -303,9 +447,14 @@ impl AppState {
             Route::Default { query } => self.build_default_results(&query),
         };
 
+        self.clamp_selection();
+    }
+
+    fn clamp_selection(&mut self) {
         if self.selected_index >= self.results.len() {
             self.selected_index = 0;
         }
+        self.keep_selection_in_viewport();
     }
 
     fn build_shell_results(
@@ -329,10 +478,12 @@ impl AppState {
                 subtitle: if elevated {
                     "Type a command and press Enter (triggers Windows UAC)".to_string()
                 } else {
-                    "Enter = run inline (hidden) · Shift+Enter = open in Windows Terminal".to_string()
+                    "Enter = run inline (hidden) · Shift+Enter = open in Windows Terminal"
+                        .to_string()
                 },
                 icon: IconRef::Builtin(badge),
                 score: 1000,
+                match_indices: Vec::new(),
                 primary: Action::NoOp,
                 secondary: None,
                 elevated: None,
@@ -351,6 +502,7 @@ impl AppState {
             },
             icon: IconRef::Builtin(badge),
             score: 5000,
+            match_indices: Vec::new(),
             primary: Action::RunShell {
                 shell,
                 command: command.to_string(),
@@ -383,6 +535,7 @@ impl AppState {
                 subtitle: "Runs in a visible terminal window and keeps it open".to_string(),
                 icon: IconRef::Builtin("TERM"),
                 score: 4500,
+                match_indices: Vec::new(),
                 primary: Action::RunShell {
                     shell,
                     command: command.to_string(),
@@ -411,6 +564,7 @@ impl AppState {
                 subtitle: format!("{expr}  ·  Enter = copy result · Shift+Enter = copy full equation"),
                 icon: IconRef::Builtin("CALC"),
                 score: 6000,
+                match_indices: Vec::new(),
                 primary: Action::CopyText(answer.clone()),
                 secondary: Some(Action::CopyText(format!("{expr} = {answer}"))),
                 elevated: None,
@@ -426,6 +580,7 @@ impl AppState {
                 subtitle: hint,
                 icon: IconRef::Builtin("CALC"),
                 score: 1000,
+                match_indices: Vec::new(),
                 primary: Action::NoOp,
                 secondary: None,
                 elevated: None,
@@ -442,6 +597,7 @@ impl AppState {
                 subtitle: format!("Type your search query and press Enter (/{})", engine.command),
                 icon: IconRef::Builtin("WEB"),
                 score: 1000,
+                match_indices: Vec::new(),
                 primary: Action::NoOp,
                 secondary: None,
                 elevated: None,
@@ -456,6 +612,7 @@ impl AppState {
             subtitle: format!("Enter = open in browser · Shift+Enter = copy URL ({url})"),
             icon: IconRef::Builtin("WEB"),
             score: 5000,
+            match_indices: Vec::new(),
             primary: Action::OpenUrl(url.clone()),
             secondary: Some(Action::CopyText(url)),
             elevated: None,
@@ -468,9 +625,12 @@ impl AppState {
                 id: "files:empty".to_string(),
                 provider_id: "files",
                 title: "Search files with Everything...".to_string(),
-                subtitle: "Type a filename (e.g. `/f laporan.docx`) — Enter open · Shift+Enter reveal folder".to_string(),
-                icon: IconRef::Builtin("FILE"),
+                subtitle:
+                    "Type a filename (e.g. `/f laporan.docx`) — Enter open · Shift+Enter reveal folder"
+                        .to_string(),
+                icon: IconRef::Builtin("DIR"),
                 score: 1000,
+                match_indices: Vec::new(),
                 primary: Action::NoOp,
                 secondary: None,
                 elevated: None,
@@ -485,6 +645,7 @@ impl AppState {
                 subtitle: "Querying Everything IPC on background worker thread".to_string(),
                 icon: IconRef::Builtin("FILE"),
                 score: 1000,
+                match_indices: Vec::new(),
                 primary: Action::NoOp,
                 secondary: None,
                 elevated: None,
@@ -497,6 +658,7 @@ impl AppState {
                     subtitle: "Start voidtools Everything (v1.4 or v1.5a), or press Enter to download from voidtools.com".to_string(),
                     icon: IconRef::Builtin("INFO"),
                     score: 5000,
+                    match_indices: Vec::new(),
                     primary: Action::OpenUrl("https://www.voidtools.com/downloads/".to_string()),
                     secondary: Some(Action::CopyText("https://www.voidtools.com/downloads/".to_string())),
                     elevated: None,
@@ -508,6 +670,7 @@ impl AppState {
                     subtitle: "Press Enter to run `winget install voidtools.Everything` in Windows Terminal".to_string(),
                     icon: IconRef::Builtin("CMD"),
                     score: 4500,
+                    match_indices: Vec::new(),
                     primary: Action::RunShell {
                         shell: ShellKind::PowerShell,
                         command: "winget install voidtools.Everything".to_string(),
@@ -527,6 +690,7 @@ impl AppState {
                         subtitle: "Powered by voidtools Everything".to_string(),
                         icon: IconRef::Builtin("FILE"),
                         score: 0,
+                        match_indices: Vec::new(),
                         primary: Action::NoOp,
                         secondary: None,
                         elevated: None,
@@ -534,23 +698,27 @@ impl AppState {
                 }
 
                 hits.iter()
-                    .take(self.max_results())
-                    .map(|hit| ResultItem {
-                        id: format!("file:{}", hit.full_path),
-                        provider_id: "files",
-                        title: hit.name.clone(),
-                        subtitle: hit.dir.clone(),
-                        icon: IconRef::Builtin(if hit.is_folder { "DIR" } else { "FILE" }),
-                        score: 3000,
-                        primary: Action::LaunchTarget {
-                            target: hit.full_path.clone(),
-                            elevated: false,
-                        },
-                        secondary: Some(Action::OpenContainingFolder(hit.full_path.clone())),
-                        elevated: Some(Action::LaunchTarget {
-                            target: hit.full_path.clone(),
-                            elevated: true,
-                        }),
+                    .take(MAX_STORED_RESULTS)
+                    .map(|hit| {
+                        let match_indices = substring_utf16_indices(&hit.name, query);
+                        ResultItem {
+                            id: format!("file:{}", hit.full_path),
+                            provider_id: "files",
+                            title: hit.name.clone(),
+                            subtitle: hit.dir.clone(),
+                            icon: IconRef::Builtin(if hit.is_folder { "DIR" } else { "FILE" }),
+                            score: 3000,
+                            match_indices,
+                            primary: Action::LaunchTarget {
+                                target: hit.full_path.clone(),
+                                elevated: false,
+                            },
+                            secondary: Some(Action::OpenContainingFolder(hit.full_path.clone())),
+                            elevated: Some(Action::LaunchTarget {
+                                target: hit.full_path.clone(),
+                                elevated: true,
+                            }),
+                        }
                     })
                     .collect()
             }
@@ -566,6 +734,7 @@ impl AppState {
                 subtitle: "Querying active playback sessions (Spotify, Browser, VLC)".to_string(),
                 icon: IconRef::Builtin("MEDIA"),
                 score: 1000,
+                match_indices: Vec::new(),
                 primary: Action::NoOp,
                 secondary: None,
                 elevated: None,
@@ -583,12 +752,11 @@ impl AppState {
             {
                 continue;
             }
-            let icon_sym = if s.is_playing { "▶" } else { "⏸" };
             let status = if s.is_playing { "Playing" } else { "Paused" };
             let title = if s.artist.is_empty() {
-                format!("{icon_sym} {}", s.title)
+                s.title.clone()
             } else {
-                format!("{icon_sym} {} — {}", s.title, s.artist)
+                format!("{} — {}", s.title, s.artist)
             };
             let album_part = if s.album.is_empty() {
                 String::new()
@@ -607,6 +775,7 @@ impl AppState {
                 subtitle,
                 icon: IconRef::Builtin(if s.is_playing { "PLAY" } else { "PAUSE" }),
                 score: 5000,
+                match_indices: Vec::new(),
                 primary: Action::MediaControl {
                     session_index: Some(s.index),
                     command: MediaAction::TogglePlayPause,
@@ -630,6 +799,7 @@ impl AppState {
                 subtitle: "Press Enter to send system Play/Pause media key fallback".to_string(),
                 icon: IconRef::Builtin("MEDIA"),
                 score: 3000,
+                match_indices: Vec::new(),
                 primary: Action::MediaControl {
                     session_index: None,
                     command: MediaAction::TogglePlayPause,
@@ -645,6 +815,7 @@ impl AppState {
                 subtitle: "Skip forward on current media session".to_string(),
                 icon: IconRef::Builtin("NEXT"),
                 score: 2000,
+                match_indices: Vec::new(),
                 primary: Action::MediaControl {
                     session_index: None,
                     command: MediaAction::Next,
@@ -659,6 +830,7 @@ impl AppState {
                 subtitle: "Go back on current media session".to_string(),
                 icon: IconRef::Builtin("PREV"),
                 score: 1900,
+                match_indices: Vec::new(),
                 primary: Action::MediaControl {
                     session_index: None,
                     command: MediaAction::Prev,
@@ -668,7 +840,7 @@ impl AppState {
             });
         }
 
-        items.truncate(self.max_results());
+        items.truncate(MAX_STORED_RESULTS);
         items
     }
 
@@ -678,20 +850,25 @@ impl AppState {
             .processes
             .iter()
             .filter(|p| q.is_empty() || p.name.to_ascii_lowercase().contains(&q))
-            .take(self.max_results())
-            .map(|p| ResultItem {
-                id: format!("kill:{}", p.pid),
-                provider_id: "process",
-                title: format!("Kill {} (PID {})", p.name, p.pid),
-                subtitle: "Press Enter to terminate this process".to_string(),
-                icon: IconRef::Builtin("KILL"),
-                score: 3000,
-                primary: Action::KillProcess {
-                    pid: p.pid,
-                    name: p.name.clone(),
-                },
-                secondary: None,
-                elevated: None,
+            .take(MAX_STORED_RESULTS)
+            .map(|p| {
+                let title = format!("{} (PID {})", p.name, p.pid);
+                let match_indices = substring_utf16_indices(&title, query);
+                ResultItem {
+                    id: format!("kill:{}", p.pid),
+                    provider_id: "process",
+                    title,
+                    subtitle: "Press Enter to terminate this process".to_string(),
+                    icon: IconRef::Builtin("KILL"),
+                    score: 3000,
+                    match_indices,
+                    primary: Action::KillProcess {
+                        pid: p.pid,
+                        name: p.name.clone(),
+                    },
+                    secondary: None,
+                    elevated: None,
+                }
             })
             .collect();
 
@@ -700,9 +877,10 @@ impl AppState {
                 id: "kill:none".to_string(),
                 provider_id: "process",
                 title: format!("No running process matches '{query}'"),
-                subtitle: "Type part of a process name (e.g. kill notepad)".to_string(),
+                subtitle: "Type part of a process name (e.g. /kill notepad)".to_string(),
                 icon: IconRef::Builtin("KILL"),
                 score: 0,
+                match_indices: Vec::new(),
                 primary: Action::NoOp,
                 secondary: None,
                 elevated: None,
@@ -718,8 +896,9 @@ impl AppState {
                 provider_id: "apps",
                 title: "Indexing installed applications...".to_string(),
                 subtitle: "Scanning Start Menu and Microsoft Store apps".to_string(),
-                icon: IconRef::Builtin("..."),
+                icon: IconRef::Builtin("REFRESH"),
                 score: 0,
+                match_indices: Vec::new(),
                 primary: Action::NoOp,
                 secondary: None,
                 elevated: None,
@@ -728,7 +907,7 @@ impl AppState {
 
         let matches = self
             .ranker
-            .search(query, &self.apps, &self.signals, self.max_results());
+            .search(query, &self.apps, &self.signals, MAX_STORED_RESULTS);
 
         matches
             .into_iter()
@@ -752,14 +931,22 @@ impl AppState {
                     .clone()
                     .unwrap_or_else(|| app.launch_target.clone());
 
+                let (title, match_indices) = if force_admin {
+                    let prefix_len = "[Admin] ".encode_utf16().count() as u32;
+                    let shifted = scored
+                        .match_indices
+                        .into_iter()
+                        .map(|i| i + prefix_len)
+                        .collect();
+                    (format!("[Admin] {}", app.name), shifted)
+                } else {
+                    (app.name.clone(), scored.match_indices)
+                };
+
                 ResultItem {
                     id: app.id.clone(),
                     provider_id: "apps",
-                    title: if force_admin {
-                        format!("[Admin] {}", app.name)
-                    } else {
-                        app.name.clone()
-                    },
+                    title,
                     subtitle,
                     icon: IconRef::App {
                         cache_key: app.id.clone(),
@@ -767,6 +954,7 @@ impl AppState {
                         file_path: app.file_path.clone(),
                     },
                     score: scored.score,
+                    match_indices,
                     primary: Action::LaunchTarget {
                         target: if force_admin {
                             target_for_admin.clone()
@@ -788,7 +976,6 @@ impl AppState {
     fn build_default_results(&mut self, query: &str) -> Vec<ResultItem> {
         let mut items = Vec::new();
 
-        // 1. Auto-detect math/units (without `=`)
         if let Some(answer) = calc::evaluate_auto(query) {
             items.push(ResultItem {
                 id: "auto:calc".to_string(),
@@ -797,13 +984,13 @@ impl AppState {
                 subtitle: format!("Calculator · {query}  (Enter to copy)"),
                 icon: IconRef::Builtin("CALC"),
                 score: 9000,
+                match_indices: Vec::new(),
                 primary: Action::CopyText(answer.clone()),
                 secondary: Some(Action::CopyText(format!("{query} = {answer}"))),
                 elevated: None,
             });
         }
 
-        // 2. Auto-detect URL
         if let Some(url) = detect_url(query) {
             items.push(ResultItem {
                 id: "auto:url".to_string(),
@@ -812,13 +999,13 @@ impl AppState {
                 subtitle: "Open URL in default browser · Shift+Enter copy".to_string(),
                 icon: IconRef::Builtin("URL"),
                 score: 8500,
+                match_indices: Vec::new(),
                 primary: Action::OpenUrl(url.clone()),
                 secondary: Some(Action::CopyText(url)),
                 elevated: None,
             });
         }
 
-        // 3. Auto-detect existing Windows path
         if let Some(path) = detect_windows_path(query) {
             items.push(ResultItem {
                 id: "auto:path".to_string(),
@@ -827,6 +1014,7 @@ impl AppState {
                 subtitle: "Open path in Windows Explorer".to_string(),
                 icon: IconRef::Builtin("DIR"),
                 score: 8500,
+                match_indices: Vec::new(),
                 primary: Action::LaunchTarget {
                     target: path,
                     elevated: false,
@@ -836,11 +1024,9 @@ impl AppState {
             });
         }
 
-        // 4. Fuzzy-matched apps
         let mut app_items = self.build_app_results(query, false);
         items.append(&mut app_items);
 
-        // 5. Fallback web search at the bottom when query is non-empty and hits are sparse
         if !query.is_empty() && items.len() < self.max_results() {
             if let Some(google) = self.engines.first() {
                 let url = google.build_url(query);
@@ -851,6 +1037,7 @@ impl AppState {
                     subtitle: "Fallback web search · Enter to open in browser".to_string(),
                     icon: IconRef::Builtin("WEB"),
                     score: -1,
+                    match_indices: Vec::new(),
                     primary: Action::OpenUrl(url.clone()),
                     secondary: Some(Action::CopyText(url)),
                     elevated: None,
@@ -858,7 +1045,7 @@ impl AppState {
             }
         }
 
-        items.truncate(self.max_results());
+        items.truncate(MAX_STORED_RESULTS);
         items
     }
 }

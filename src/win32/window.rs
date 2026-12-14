@@ -25,15 +25,16 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
     GetMessageW, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage,
     RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SetForegroundWindow, SetTimer,
     SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_COMMAND,
-    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -65,7 +66,9 @@ use super::{
 
 pub const WINDOW_CLASS_NAME: &str = "FOUR_Launcher_Window";
 const TIMER_CARET_BLINK: usize = 1;
+const TIMER_FADE_IN: usize = 2;
 const CARET_BLINK_MS: u32 = 530;
+const FADE_TICK_MS: u32 = 16;
 
 struct UiRuntime {
     state: AppState,
@@ -81,6 +84,7 @@ struct UiRuntime {
     current_dpi: f32,
     anchor_x: i32,
     anchor_y: i32,
+    last_mouse_phys: (i16, i16),
 }
 
 thread_local! {
@@ -146,6 +150,7 @@ pub fn run(initial_config: FourConfig, initial_error: Option<String>) -> Result<
             current_dpi: 96.0,
             anchor_x: 300,
             anchor_y: 200,
+            last_mouse_phys: (-1, -1),
         });
     });
 
@@ -244,11 +249,8 @@ fn create_hidden_window(width: i32) -> Result<HWND, String> {
 
 /// Applies Windows 11 rounded corners, immersive dark/light mode, and Mica/Acrylic/Solid backdrop.
 fn apply_win11_styling(hwnd: HWND, theme: &config::schema::ThemeConfig) {
-    let is_dark = match theme.mode.to_ascii_lowercase().as_str() {
-        "dark" => true,
-        "light" => false,
-        _ => autostart::is_system_dark_mode(),
-    };
+    let is_dark =
+        config::schema::resolve_preset(&theme.mode, autostart::is_system_dark_mode()).is_dark;
     let backdrop: DWM_SYSTEMBACKDROP_TYPE = match theme.backdrop.to_ascii_lowercase().as_str() {
         "acrylic" => DWMSBT_TRANSIENTWINDOW,
         "solid" | "none" => DWMSBT_NONE,
@@ -299,10 +301,15 @@ fn show_window(hwnd: HWND) {
         let Some(rt) = borrow.as_mut() else { return };
 
         rt.state.on_show();
+        rt.last_mouse_phys = (-1, -1);
 
         // Compute monitor & DPI where the mouse cursor currently is.
         let logical_w = rt.state.config.window.width;
-        let (x, y, dpi) = compute_cursor_monitor_origin(logical_w, &rt.state.config.window.position);
+        let (x, y, dpi) = compute_cursor_monitor_origin(
+            logical_w,
+            &rt.state.config.window.position,
+            rt.state.config.layout.top_offset_percent,
+        );
         rt.anchor_x = x;
         rt.anchor_y = y;
         rt.current_dpi = dpi;
@@ -311,13 +318,16 @@ fn show_window(hwnd: HWND) {
         let phys_w = (logical_w * scale).round() as i32;
         let phys_h = (renderer::desired_logical_height(&rt.state) * scale).round() as i32;
 
-        // SAFETY: Position and show window, then start caret timer (only while visible).
+        // SAFETY: Position and show window, then start caret timer (and optional 80 ms fade-in timer).
         unsafe {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, phys_w, phys_h, SWP_NOACTIVATE);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
             let _ = SetTimer(Some(hwnd), TIMER_CARET_BLINK, CARET_BLINK_MS, None);
+            if rt.state.fade_alpha < 0.999 {
+                let _ = SetTimer(Some(hwnd), TIMER_FADE_IN, FADE_TICK_MS, None);
+            }
         }
 
         render_now(rt, phys_w as u32, phys_h as u32);
@@ -347,9 +357,10 @@ fn hide_window(hwnd: HWND) {
         return;
     }
 
-    // SAFETY: Destroy caret timer BEFORE hiding so zero timers exist while hidden!
+    // SAFETY: Destroy ALL timers BEFORE hiding so zero timers exist while hidden (0% idle CPU)!
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_CARET_BLINK);
+        let _ = KillTimer(Some(hwnd), TIMER_FADE_IN);
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
     eco_qos::set_efficiency_mode(true);
@@ -410,7 +421,11 @@ fn render_now(rt: &mut UiRuntime, phys_w: u32, phys_h: u32) {
     }
 }
 
-fn compute_cursor_monitor_origin(logical_w: f32, position: &str) -> (i32, i32, f32) {
+fn compute_cursor_monitor_origin(
+    logical_w: f32,
+    position: &str,
+    top_offset_percent: u32,
+) -> (i32, i32, f32) {
     // SAFETY: Queries cursor position, monitor work area, and monitor effective DPI.
     unsafe {
         let mut cursor = POINT::default();
@@ -441,7 +456,8 @@ fn compute_cursor_monitor_origin(logical_w: f32, position: &str) -> (i32, i32, f
             let y = if position == "primary_center" {
                 work.top + (work_h / 3)
             } else {
-                work.top + (work_h / 6) // High top third (KRunner style)
+                let pct = i64::from(top_offset_percent.clamp(5, 65));
+                work.top + ((i64::from(work_h) * pct) / 100) as i32
             };
             (x, y, dpi)
         } else {
@@ -517,47 +533,11 @@ fn handle_keydown(hwnd: HWND, vk: u16) {
         let chosen = UI.with(|slot| {
             let b = slot.borrow();
             let rt = b.as_ref()?;
-            rt.state.selected_result().and_then(|item| {
-                let act = if ctrl && shift {
-                    item.elevated.clone().or_else(|| Some(item.primary.clone()))
-                } else if shift {
-                    item.secondary.clone().or_else(|| Some(item.primary.clone()))
-                } else {
-                    Some(item.primary.clone())
-                };
-                act.map(|a| (item.id.clone(), a))
-            })
+            select_item_action(rt.state.selected_result()?, ctrl, shift)
         });
 
         if let Some((item_id, action)) = chosen {
-            // Execute with ZERO RefCell borrows held so nested UAC/modal message loops are 100% safe.
-            match execute_action_detached(hwnd, &action) {
-                ActionOutcome::Hide => {
-                    UI.with(|slot| {
-                        if let Ok(mut b) = slot.try_borrow_mut() {
-                            if let Some(rt) = b.as_mut() {
-                                rt.state.record_selected_launch(&item_id);
-                                rt.state.clear_after_launch();
-                            }
-                        }
-                    });
-                    hide_window(hwnd);
-                }
-                ActionOutcome::Redraw => {
-                    UI.with(|slot| {
-                        if let Ok(mut b) = slot.try_borrow_mut() {
-                            if let Some(rt) = b.as_mut() {
-                                resize_and_redraw(hwnd, rt);
-                                reset_caret_timer(hwnd);
-                            }
-                        }
-                    });
-                }
-                ActionOutcome::Quit => {
-                    // SAFETY: Request clean exit of our own message loop.
-                    unsafe { PostQuitMessage(0) };
-                }
-            }
+            finish_detached_action(hwnd, &item_id, &action);
         }
         return;
     }
@@ -625,6 +605,12 @@ fn handle_keydown(hwnd: HWND, vk: u16) {
             v if v == VK_DOWN.0 => {
                 rt.state.move_selection_down();
                 dirty = true;
+            }
+            v if v == VK_PRIOR.0 => {
+                dirty = rt.state.scroll_by(-8);
+            }
+            v if v == VK_NEXT.0 => {
+                dirty = rt.state.scroll_by(8);
             }
             v if v == VK_TAB.0 => {
                 if rt.state.try_tab_autocomplete() {
@@ -699,6 +685,200 @@ fn handle_char(hwnd: HWND, ch: char) {
         dispatch_async_providers_if_needed(hwnd, rt);
         resize_and_redraw(hwnd, rt);
         reset_caret_timer(hwnd);
+    });
+}
+
+fn select_item_action(
+    item: &crate::core::ResultItem,
+    ctrl: bool,
+    shift: bool,
+) -> Option<(String, Action)> {
+    let act = if ctrl && shift {
+        item.elevated.clone().or_else(|| Some(item.primary.clone()))
+    } else if shift {
+        item.secondary.clone().or_else(|| Some(item.primary.clone()))
+    } else {
+        Some(item.primary.clone())
+    };
+    act.map(|a| (item.id.clone(), a))
+}
+
+fn finish_detached_action(hwnd: HWND, item_id: &str, action: &Action) {
+    // Execute with ZERO RefCell borrows held so nested UAC/modal message loops are 100% safe.
+    match execute_action_detached(hwnd, action) {
+        ActionOutcome::Hide => {
+            UI.with(|slot| {
+                if let Ok(mut b) = slot.try_borrow_mut() {
+                    if let Some(rt) = b.as_mut() {
+                        rt.state.record_selected_launch(item_id);
+                        rt.state.clear_after_launch();
+                    }
+                }
+            });
+            hide_window(hwnd);
+        }
+        ActionOutcome::Redraw => {
+            UI.with(|slot| {
+                if let Ok(mut b) = slot.try_borrow_mut() {
+                    if let Some(rt) = b.as_mut() {
+                        resize_and_redraw(hwnd, rt);
+                        reset_caret_timer(hwnd);
+                    }
+                }
+            });
+        }
+        ActionOutcome::Quit => {
+            // SAFETY: Request clean exit of our own message loop.
+            unsafe { PostQuitMessage(0) };
+        }
+    }
+}
+
+fn handle_mousemove(_hwnd: HWND, lparam: LPARAM) {
+    let px = (lparam.0 & 0xFFFF) as i16;
+    let py = ((lparam.0 >> 16) & 0xFFFF) as i16;
+
+    UI.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(rt) = borrow.as_mut() else { return };
+        if !rt.state.visible || rt.last_mouse_phys == (px, py) {
+            return;
+        }
+        // Ignore the initial synthetic WM_MOUSEMOVE right after ShowWindow so a stationary
+        // cursor never overrides keyboard row 0 until the user actually moves the mouse.
+        if rt.last_mouse_phys == (-1, -1) {
+            rt.last_mouse_phys = (px, py);
+            return;
+        }
+        rt.last_mouse_phys = (px, py);
+
+        let scale = rt.current_dpi / 96.0;
+        let logical_y = (f32::from(py)) / scale;
+        if let Some(vis_row) = renderer::hit_test_row(&rt.state, logical_y) {
+            if rt.state.select_visible_row(vis_row) {
+                let w = (rt.state.config.window.width * scale).round() as u32;
+                let h = (renderer::desired_logical_height(&rt.state) * scale).round() as u32;
+                render_now(rt, w, h);
+            }
+        }
+    });
+}
+
+fn handle_lbuttonup(hwnd: HWND, lparam: LPARAM) {
+    let px = (lparam.0 & 0xFFFF) as i16;
+    let py = ((lparam.0 >> 16) & 0xFFFF) as i16;
+    let ctrl = key_down(VK_CONTROL.0);
+    let shift = key_down(VK_SHIFT.0);
+
+    enum ClickDecision {
+        None,
+        CopyText(String),
+        Execute(String, Action),
+    }
+
+    let decision = UI.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return ClickDecision::None;
+        };
+        let Some(rt) = borrow.as_mut() else {
+            return ClickDecision::None;
+        };
+        if !rt.state.visible {
+            return ClickDecision::None;
+        }
+
+        let scale = rt.current_dpi / 96.0;
+        let logical_x = f32::from(px) / scale;
+        let logical_y = f32::from(py) / scale;
+        let logical_w = rt.state.config.window.width;
+        let sb_h = rt.state.config.layout.search_bar_height;
+
+        // 1. Click inside search bar -> move text caret to clicked character
+        if logical_y >= 0.0 && logical_y <= sb_h {
+            if let Some(ref r) = rt.renderer {
+                let utf16_idx = r.hit_test_input_caret(&rt.state, logical_x, logical_w);
+                rt.state.input.set_caret_utf16(utf16_idx);
+                rt.state.caret_visible = true;
+                let w = (logical_w * scale).round() as u32;
+                let h = (renderer::desired_logical_height(&rt.state) * scale).round() as u32;
+                render_now(rt, w, h);
+                reset_caret_timer(hwnd);
+            }
+            return ClickDecision::None;
+        }
+
+        // 2. Click on OutputPanel header keycaps (`↵ Copy` or `Esc`)
+        if let Some(panel) = rt.state.output_panel.clone() {
+            let header_top = sb_h + 11.0;
+            let header_bot = sb_h + 43.0;
+            let card_right = logical_w - (rt.state.config.layout.padding_x - 2.0);
+            if logical_y >= header_top && logical_y <= header_bot {
+                if logical_x >= card_right - 50.0 && logical_x <= card_right - 8.0 {
+                    rt.state.output_panel = None;
+                    rt.state.status_message = None;
+                    resize_and_redraw(hwnd, rt);
+                    reset_caret_timer(hwnd);
+                } else if logical_x >= card_right - 118.0 && logical_x < card_right - 50.0 {
+                    rt.state.status_message = Some("Copied output to clipboard.".to_string());
+                    resize_and_redraw(hwnd, rt);
+                    reset_caret_timer(hwnd);
+                    return ClickDecision::CopyText(panel.body);
+                }
+            }
+            return ClickDecision::None;
+        }
+
+        // 3. Click on a visible result row -> select & execute action
+        if let Some(vis_row) = renderer::hit_test_row(&rt.state, logical_y) {
+            let _ = rt.state.select_visible_row(vis_row);
+            if let Some((id, act)) = rt
+                .state
+                .selected_result()
+                .and_then(|item| select_item_action(item, ctrl, shift))
+            {
+                return ClickDecision::Execute(id, act);
+            }
+        }
+
+        ClickDecision::None
+    });
+
+    match decision {
+        ClickDecision::None => {}
+        ClickDecision::CopyText(body) => {
+            clipboard::set_text(hwnd, &body);
+        }
+        ClickDecision::Execute(item_id, action) => {
+            finish_detached_action(hwnd, &item_id, &action);
+        }
+    }
+}
+
+fn handle_mousewheel(_hwnd: HWND, wparam: WPARAM) {
+    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+    if delta == 0 {
+        return;
+    }
+    let notches = (i32::from(delta.unsigned_abs()) / 120).max(1);
+    let lines = if delta > 0 {
+        -(notches * 3)
+    } else {
+        notches * 3
+    };
+
+    UI.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(rt) = borrow.as_mut() else { return };
+        if rt.state.visible && rt.state.scroll_by(lines) {
+            let scale = rt.current_dpi / 96.0;
+            let w = (rt.state.config.window.width * scale).round() as u32;
+            let h = (renderer::desired_logical_height(&rt.state) * scale).round() as u32;
+            render_now(rt, w, h);
+        }
     });
 }
 
@@ -796,10 +976,10 @@ fn execute_action_detached(hwnd: HWND, action: &Action) -> ActionOutcome {
                 let shared_output = UI.with(|slot| {
                     let mut b = slot.borrow_mut();
                     let rt = b.as_mut()?;
-                    rt.state.output_panel = Some(OutputPanel {
-                        title: format!("Running: {command}"),
-                        body: "Executing in background...".to_string(),
-                    });
+                    rt.state.output_panel = Some(OutputPanel::new(
+                        format!("Running: {command}"),
+                        "Executing in background...".to_string(),
+                    ));
                     Some(Arc::clone(&rt.shared_output))
                 });
                 if let Some(shared) = shared_output {
@@ -925,7 +1105,7 @@ fn execute_command_detached(hwnd: HWND, raw: &str) -> ActionOutcome {
             UI.with(|slot| {
                 if let Ok(mut b) = slot.try_borrow_mut() {
                     if let Some(rt) = b.as_mut() {
-                        rt.state.output_panel = Some(OutputPanel { title, body });
+                        rt.state.output_panel = Some(OutputPanel::new(title, body));
                     }
                 }
             });
@@ -999,18 +1179,22 @@ fn execute_command_detached(hwnd: HWND, raw: &str) -> ActionOutcome {
                 .positional
                 .first()
                 .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_else(|| "system".to_string());
-            if !matches!(mode.as_str(), "dark" | "light" | "system") {
+                .unwrap_or_else(|| "emerald".to_string());
+            if !config::schema::THEME_PRESETS.contains(&mode.as_str()) {
+                let list = config::schema::THEME_PRESETS.join(" | ");
                 UI.with(|slot| {
                     if let Ok(mut b) = slot.try_borrow_mut() {
                         if let Some(rt) = b.as_mut() {
-                            rt.state.status_message =
-                                Some("Usage: /theme dark | light | system".to_string());
+                            rt.state.status_message = Some(format!("Usage: /theme {list}"));
                         }
                     }
                 });
                 return ActionOutcome::Redraw;
             }
+            let persist_note = match config::persist_theme_mode(&mode) {
+                Ok(()) => format!("Switched & saved theme to '{mode}'."),
+                Err(err) => format!("Switched theme to '{mode}' (save warning: {err})"),
+            };
             UI.with(|slot| {
                 if let Ok(mut b) = slot.try_borrow_mut() {
                     if let Some(rt) = b.as_mut() {
@@ -1019,7 +1203,7 @@ fn execute_command_detached(hwnd: HWND, raw: &str) -> ActionOutcome {
                         if let Some(ref mut r) = rt.renderer {
                             r.apply_theme(&rt.state.config.theme);
                         }
-                        rt.state.status_message = Some(format!("Switched theme to '{mode}'."));
+                        rt.state.status_message = Some(persist_note);
                     }
                 }
             });
@@ -1281,10 +1465,10 @@ fn execute_command_detached(hwnd: HWND, raw: &str) -> ActionOutcome {
                         Some("Paste an image with Ctrl+V first, then run /ocr.".to_string());
                     return None;
                 };
-                rt.state.output_panel = Some(OutputPanel {
-                    title: "Running Offline OCR (English + Indonesian)...".to_string(),
-                    body: "Processing on worker thread (first run downloads ~8 MB ocrs models once into %LOCALAPPDATA%\\FOUR\\models\\).".to_string(),
-                });
+                rt.state.output_panel = Some(OutputPanel::new(
+                    "Running Offline OCR (English + Indonesian)...".to_string(),
+                    "Processing on worker thread (first run downloads ~8 MB ocrs models once into %LOCALAPPDATA%\\FOUR\\models\\).".to_string(),
+                ));
                 Some((
                     Arc::clone(&attached.image),
                     rt.state.config.image.ocr_max_dimension,
@@ -1372,14 +1556,14 @@ fn execute_command_detached(hwnd: HWND, raw: &str) -> ActionOutcome {
                 UI.with(|slot| {
                     if let Ok(mut b) = slot.try_borrow_mut() {
                         if let Some(rt) = b.as_mut() {
-                            rt.state.output_panel = Some(OutputPanel {
-                                title: format!("FOUR v{} — Diagnostics", env!("CARGO_PKG_VERSION")),
-                                body: format!(
+                            rt.state.output_panel = Some(OutputPanel::new(
+                                format!("FOUR v{} — Diagnostics", env!("CARGO_PKG_VERSION")),
+                                format!(
                                     "Log folder: {}\nCache file: {}\nTip: run `/debug logs` to open the log folder in Explorer.",
                                     logger::log_dir().display(),
                                     indexing::cache_file_path().display(),
                                 ),
-                            });
+                            ));
                         }
                     }
                 });
@@ -1423,14 +1607,14 @@ fn trigger_update(hwnd: HWND, check_only: bool) {
     let info = UI.with(|slot| {
         let mut b = slot.borrow_mut();
         let rt = b.as_mut()?;
-        rt.state.output_panel = Some(OutputPanel {
-            title: if check_only {
+        rt.state.output_panel = Some(OutputPanel::new(
+            if check_only {
                 "Checking GitHub Releases...".to_string()
             } else {
                 "Checking & Installing FOUR Update...".to_string()
             },
-            body: "Contacting GitHub Releases on demand (never runs in background).".to_string(),
-        });
+            "Contacting GitHub Releases on demand (never runs in background).".to_string(),
+        ));
         Some((
             rt.state.config.general.update_repo.clone(),
             Arc::clone(&rt.shared_update),
@@ -1547,7 +1731,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         .ok()
                         .and_then(|mut g| g.take());
                     if let Some((title, body)) = ready {
-                        rt.state.output_panel = Some(OutputPanel { title, body });
+                        rt.state.output_panel = Some(OutputPanel::new(title, body));
                         if rt.state.visible {
                             resize_and_redraw(hwnd, rt);
                         }
@@ -1616,7 +1800,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                                     copy_to_clipboard,
                                 } => {
                                     copy_text = copy_to_clipboard;
-                                    rt.state.output_panel = Some(OutputPanel { title, body });
+                                    rt.state.output_panel = Some(OutputPanel::new(title, body));
                                 }
                                 ImageOpResult::QrResults { items, status } => {
                                     rt.state.output_panel = None;
@@ -1650,7 +1834,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         if let Some(outcome) = ready {
                             match outcome {
                                 UpdateOutcome::Panel { title, body } => {
-                                    rt.state.output_panel = Some(OutputPanel { title, body });
+                                    rt.state.output_panel = Some(OutputPanel::new(title, body));
                                     if rt.state.visible {
                                         resize_and_redraw(hwnd, rt);
                                     }
@@ -1735,6 +1919,18 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
             LRESULT(0)
         }
+        WM_MOUSEMOVE => {
+            handle_mousemove(hwnd, lparam);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            handle_lbuttonup(hwnd, lparam);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            handle_mousewheel(hwnd, wparam);
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_CARET_BLINK {
                 UI.with(|slot| {
@@ -1751,6 +1947,34 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         }
                     }
                 });
+            } else if wparam.0 == TIMER_FADE_IN {
+                let mut done = false;
+                UI.with(|slot| {
+                    if let Ok(mut borrow) = slot.try_borrow_mut() {
+                        if let Some(rt) = borrow.as_mut() {
+                            if rt.state.visible {
+                                rt.state.fade_alpha = (rt.state.fade_alpha + 0.26).min(1.0);
+                                if rt.state.fade_alpha >= 0.999 {
+                                    rt.state.fade_alpha = 1.0;
+                                    done = true;
+                                }
+                                let scale = rt.current_dpi / 96.0;
+                                let w = (rt.state.config.window.width * scale).round() as u32;
+                                let h = (renderer::desired_logical_height(&rt.state) * scale)
+                                    .round() as u32;
+                                render_now(rt, w, h);
+                            } else {
+                                done = true;
+                            }
+                        }
+                    }
+                });
+                if done {
+                    // SAFETY: Kill the ~80 ms fade timer immediately once complete so idle CPU stays 0%!
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_FADE_IN);
+                    }
+                }
             }
             LRESULT(0)
         }

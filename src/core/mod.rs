@@ -111,6 +111,8 @@ pub struct ResultItem {
     pub subtitle: String,
     pub icon: IconRef,
     pub score: i64,
+    /// UTF-16 code-unit indices in `title` that matched the query (for accent highlighting).
+    pub match_indices: Vec<u32>,
     pub primary: Action,
     pub secondary: Option<Action>,
     pub elevated: Option<Action>,

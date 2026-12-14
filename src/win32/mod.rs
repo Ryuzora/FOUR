@@ -7,6 +7,7 @@ pub mod autostart;
 pub mod clipboard;
 pub mod eco_qos;
 pub mod hotkey;
+pub mod icons;
 pub mod media_winrt;
 pub mod process_exec;
 pub mod renderer;

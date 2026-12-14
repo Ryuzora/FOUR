@@ -200,6 +200,7 @@ fn build_qr_result(content: &str, auto_copy: bool) -> ImageOpResult {
                 subtitle: "Enter = open in default browser · Shift+Enter = copy URL".to_string(),
                 icon: IconRef::Builtin("QR"),
                 score: 6000,
+                match_indices: Vec::new(),
                 primary: Action::OpenUrl(trimmed.to_string()),
                 secondary: Some(Action::CopyText(trimmed.to_string())),
                 elevated: None,
@@ -211,6 +212,7 @@ fn build_qr_result(content: &str, auto_copy: bool) -> ImageOpResult {
                 subtitle: trimmed.to_string(),
                 icon: IconRef::Builtin("COPY"),
                 score: 5000,
+                match_indices: Vec::new(),
                 primary: Action::CopyText(trimmed.to_string()),
                 secondary: None,
                 elevated: None,
@@ -258,6 +260,7 @@ fn build_wifi_qr_items(wifi: WifiCredentials) -> ImageOpResult {
                 .to_string(),
             icon: IconRef::Builtin("WIFI"),
             score: 6000,
+            match_indices: Vec::new(),
             primary: Action::CopyText(copy_payload),
             secondary: Some(Action::ConnectWifi {
                 ssid: wifi.ssid.clone(),
@@ -273,6 +276,7 @@ fn build_wifi_qr_items(wifi: WifiCredentials) -> ImageOpResult {
             subtitle: format!("Security: {} · Uses Windows native WLAN API", wifi.auth_type),
             icon: IconRef::Builtin("WIFI"),
             score: 5500,
+            match_indices: Vec::new(),
             primary: Action::ConnectWifi {
                 ssid: wifi.ssid,
                 password: wifi.password,

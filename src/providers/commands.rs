@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+use crate::config::schema::THEME_PRESETS;
 use crate::core::command_args::{CommandArgs, CommandSpec};
+use crate::core::ranker::substring_utf16_indices;
 use crate::core::router::SearchEngine;
 use crate::core::{Action, IconRef, ResultItem};
 
@@ -83,12 +85,13 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "theme",
         aliases: &[],
-        usage: "/theme [dark|light|system]",
-        description: "Switch color theme live",
-        help_detail: "Usage: /theme [dark|light|system]\n\
-                      Examples: /theme dark, /theme light, /theme system",
+        usage: "/theme [emerald|dark|catppuccin|tokyonight|nord|rosepine|light|system]",
+        description: "Switch theme preset live and save it to config.toml",
+        help_detail: "Usage: /theme <preset>\n\
+                      Presets: emerald, dark, catppuccin, tokyonight, nord, rosepine, light, system\n\
+                      Your choice is saved automatically to %APPDATA%\\FOUR\\config.toml!",
         requires_image: false,
-        completions: &["dark", "light", "system"],
+        completions: THEME_PRESETS,
     },
     CommandSpec {
         name: "autostart",
@@ -372,13 +375,16 @@ pub fn query_commands(raw: &str, engines: &[SearchEngine]) -> Vec<ResultItem> {
             format!("{}  —  {}", spec.usage, spec.description)
         };
 
+        let title = format!("/{}", spec.name);
+        let match_indices = substring_utf16_indices(&title, q);
         out.push(ResultItem {
             id: format!("cmd:{}", spec.name),
             provider_id: "commands",
-            title: format!("/{}", spec.name),
+            title,
             subtitle,
-            icon: IconRef::Builtin("CMD"),
+            icon: IconRef::Builtin(command_icon_tag(spec.name)),
             score: if exact { 5000 } else { 3000 },
+            match_indices,
             primary: Action::Custom {
                 provider: "commands",
                 payload: if exact {
@@ -413,13 +419,16 @@ pub fn query_commands(raw: &str, engines: &[SearchEngine]) -> Vec<ResultItem> {
             format!("/{} ({}) <query>", eng.command, al.join(", "))
         };
 
+        let title = format!("/{}", eng.command);
+        let match_indices = substring_utf16_indices(&title, q);
         out.push(ResultItem {
             id: format!("cmd:search:{}", eng.command),
             provider_id: "commands",
-            title: format!("/{}", eng.command),
+            title,
             subtitle: format!("{alias_hint}  —  Search {}", eng.name),
             icon: IconRef::Builtin("WEB"),
             score: if exact { 4900 } else { 2800 },
+            match_indices,
             primary: Action::Custom {
                 provider: "fill_input",
                 payload: format!("/{} ", eng.command),
@@ -591,6 +600,41 @@ pub fn find_spec(name: &str) -> Option<&'static CommandSpec> {
     COMMANDS
         .iter()
         .find(|c| c.name == lower || c.aliases.iter().any(|a| *a == lower))
+}
+
+fn command_icon_tag(name: &str) -> &'static str {
+    match name {
+        "help" => "HELP",
+        "file" => "DIR",
+        "kill" => "KILL",
+        "media" => "MEDIA",
+        "config" | "settings" => "SETTINGS",
+        "reload" => "REFRESH",
+        "theme" => "PALETTE",
+        "autostart" | "power" => "ZAP",
+        "pp" => "PLAY",
+        "next" => "NEXT",
+        "prev" => "PREV",
+        "qr" => "QR",
+        "lens" => "CAMERA",
+        "ocr" => "SCAN",
+        "save" | "update" => "DOWNLOAD",
+        "copy" => "COPY",
+        "vol" => "VOL",
+        "mute" => "MUTE",
+        "mic" => "MIC",
+        "bright" => "SUN",
+        "wifi" => "WIFI",
+        "bt" => "BT",
+        "lock" => "LOCK",
+        "sleep" => "MOON",
+        "restart" => "REFRESH",
+        "shutdown" | "quit" => "POWER",
+        "signout" => "LOGOUT",
+        "emptybin" => "TRASH",
+        "debug" => "INFO",
+        _ => "CMD",
+    }
 }
 
 #[cfg(test)]

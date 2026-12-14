@@ -31,6 +31,22 @@ impl TextInput {
         self.text[..self.caret].encode_utf16().count() as u32
     }
 
+    /// Moves the caret to the UTF-8 character boundary corresponding to `utf16_offset`
+    /// (used when clicking inside the input box via DirectWrite `HitTestPoint`) and clears selection.
+    pub fn set_caret_utf16(&mut self, utf16_offset: u32) {
+        let mut seen_utf16: u32 = 0;
+        let mut byte_idx = self.text.len();
+        for (i, ch) in self.text.char_indices() {
+            if seen_utf16 >= utf16_offset {
+                byte_idx = i;
+                break;
+            }
+            seen_utf16 += ch.len_utf16() as u32;
+        }
+        self.caret = byte_idx;
+        self.anchor = None;
+    }
+
     /// Returns the active selection range in UTF-8 byte indices, if any.
     pub fn selection_bytes(&self) -> Option<Range<usize>> {
         let anchor = self.anchor?;
@@ -352,5 +368,11 @@ mod tests {
         input.move_left(true);
         assert_eq!(input.selected_text(), Some("b"));
         assert_eq!(input.selection_utf16(), Some(3..4));
+
+        input.set_caret_utf16(1);
+        assert_eq!(input.caret_byte_index(), 1);
+        assert_eq!(input.selected_text(), None);
+        input.set_caret_utf16(3);
+        assert_eq!(input.caret_byte_index(), 1 + '🚀'.len_utf8());
     }
 }

@@ -1,24 +1,29 @@
-//! Hardware-accelerated Direct2D + DirectWrite + DirectComposition renderer.
+//! Hardware-accelerated Direct2D + DirectWrite + DirectComposition renderer (v1.1).
 //!
 //! Performance highlights:
 //! - Prefers the low-power integrated GPU (`DXGI_GPU_PREFERENCE_MINIMUM_POWER`)
 //!   so FOUR never wakes a discrete laptop GPU (e.g. RTX 2050).
-//! - Renders strictly on demand (no background render loop).
-//! - Uses premultiplied alpha over Windows 11 Mica backdrop.
+//! - Renders strictly on demand (no background render loop; 0% idle CPU).
+//! - Supports 2-stop diagonal translucent gradients over Windows 11 Mica/Acrylic,
+//!   1px specular glass border, DirectWrite matched-letter highlighting, native
+//!   Lucide vector icons, styled keycap pills, and smooth viewport scrollbars.
 //! - Automatically recovers if Direct2D reports `D2DERR_RECREATE_TARGET`.
 
 use std::collections::HashMap;
 
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1SolidColorBrush,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap1,
+    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
@@ -33,11 +38,11 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
-    IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -48,38 +53,104 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory2, IDXGIFactory6,
     IDXGISurface, IDXGISwapChain1,
 };
-use windows::core::{Interface, PCWSTR};
+use windows::core::{BOOL, Interface, PCWSTR};
+use windows_numerics::Vector2;
 
 use crate::app::AppState;
-use crate::config::schema::{ThemeConfig, parse_hex_rgb};
+use crate::config::schema::{
+    RgbaColor, ThemeConfig, parse_hex_rgb, parse_hex_rgba, resolve_preset,
+};
 use crate::core::IconRef;
 use crate::logger;
 
-use super::{autostart, shell_apps, to_wide_null};
+use super::{autostart, icons, shell_apps, to_wide_null};
 
-pub const SEARCH_BAR_HEIGHT: f32 = 58.0;
-pub const RESULT_ROW_HEIGHT: f32 = 52.0;
 pub const FOOTER_HEIGHT: f32 = 28.0;
 pub const LIST_PADDING_Y: f32 = 6.0;
-pub const OUTPUT_PANEL_HEIGHT: f32 = 300.0;
+pub const OUTPUT_PANEL_HEIGHT: f32 = 304.0;
+const PANEL_VISIBLE_LINES: usize = 13;
 
-/// Computes the desired logical window height for the current application state.
-pub fn desired_logical_height(state: &AppState) -> f32 {
-    if state.output_panel.is_some() {
-        SEARCH_BAR_HEIGHT + 1.0 + OUTPUT_PANEL_HEIGHT + FOOTER_HEIGHT
-    } else if state.results.is_empty() {
-        SEARCH_BAR_HEIGHT + FOOTER_HEIGHT
-    } else {
-        SEARCH_BAR_HEIGHT
-            + 1.0
-            + LIST_PADDING_Y * 2.0
-            + (state.results.len() as f32) * RESULT_ROW_HEIGHT
-            + FOOTER_HEIGHT
+/// Returns whether the bottom status/hint bar should currently be visible.
+pub fn footer_is_visible(state: &AppState) -> bool {
+    match state
+        .config
+        .layout
+        .show_footer
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "always" => true,
+        "never" => false,
+        _ => {
+            state.config_error.is_some()
+                || state.status_message.is_some()
+                || state.output_panel.is_some()
+        }
     }
 }
 
+/// Computes the desired logical window height (in DIPs) for the current state & layout config.
+pub fn desired_logical_height(state: &AppState) -> f32 {
+    let sb_h = state.config.layout.search_bar_height;
+    let row_h = state.config.layout.row_height;
+    let footer_h = if footer_is_visible(state) {
+        FOOTER_HEIGHT
+    } else {
+        0.0
+    };
+    let vis_count = state.visible_results().len();
+
+    if state.output_panel.is_some() {
+        sb_h + 1.0 + OUTPUT_PANEL_HEIGHT + footer_h
+    } else if vis_count == 0 {
+        sb_h + footer_h
+    } else {
+        sb_h + 1.0 + LIST_PADDING_Y * 2.0 + (vis_count as f32) * row_h + footer_h
+    }
+}
+
+/// Hit-tests a logical Y coordinate against currently visible result rows.
+/// Returns a visible-slice index (`0..state.visible_results().len()`).
+pub fn hit_test_row(state: &AppState, logical_y: f32) -> Option<usize> {
+    if state.output_panel.is_some() {
+        return None;
+    }
+    let vis_len = state.visible_results().len();
+    if vis_len == 0 {
+        return None;
+    }
+    let top = state.config.layout.search_bar_height + 1.0 + LIST_PADDING_Y;
+    let row_h = state.config.layout.row_height;
+    if logical_y < top {
+        return None;
+    }
+    let idx = ((logical_y - top) / row_h).floor() as usize;
+    if idx < vis_len { Some(idx) } else { None }
+}
+
+/// Computes `(text_left, text_right)` in DIPs for the search bar input box.
+fn search_bar_text_bounds(width: f32, state: &AppState) -> (f32, f32) {
+    let pad_x = state.config.layout.padding_x;
+    let mut text_left = if state.config.layout.show_logo {
+        pad_x + 42.0
+    } else {
+        pad_x + 4.0
+    };
+    if let Some(ref img) = state.attached_image {
+        let chip_label = img.chip_label();
+        let chip_w = 34.0 + (chip_label.len() as f32 * 7.2) + 12.0;
+        text_left += chip_w + 10.0;
+    }
+    let text_right = (width - pad_x - 2.0).max(text_left + 40.0);
+    (text_left, text_right)
+}
+
 struct Palette {
-    bg: D2D1_COLOR_F,
+    is_dark: bool,
+    bg_start: D2D1_COLOR_F,
+    bg_end: Option<D2D1_COLOR_F>,
+    border: D2D1_COLOR_F,
     divider: D2D1_COLOR_F,
     text_primary: D2D1_COLOR_F,
     text_secondary: D2D1_COLOR_F,
@@ -89,56 +160,157 @@ struct Palette {
     row_hover_bg: D2D1_COLOR_F,
     badge_bg: D2D1_COLOR_F,
     badge_text: D2D1_COLOR_F,
+    keycap_bg: D2D1_COLOR_F,
+    keycap_border: D2D1_COLOR_F,
+    panel_bg: D2D1_COLOR_F,
 }
 
 impl Palette {
     fn from_theme(theme: &ThemeConfig) -> Self {
-        let dark = match theme.mode.to_ascii_lowercase().as_str() {
-            "dark" => true,
-            "light" => false,
-            _ => autostart::is_system_dark_mode(),
-        };
+        let preset = resolve_preset(&theme.mode, autostart::is_system_dark_mode());
 
-        let (ar, ag, ab) = if theme.accent.eq_ignore_ascii_case("system") {
-            autostart::system_accent_rgb().unwrap_or((96, 185, 255))
-        } else {
-            parse_hex_rgb(&theme.accent).unwrap_or((96, 185, 255))
-        };
-
-        let alpha = if theme.backdrop.eq_ignore_ascii_case("solid") {
-            theme.opacity.max(0.94)
+        let base_alpha = if theme.backdrop.eq_ignore_ascii_case("solid") {
+            theme.opacity.max(0.95)
         } else {
             theme.opacity
         };
 
-        if dark {
-            Self {
-                bg: rgba(24, 24, 28, alpha),
-                divider: rgba(255, 255, 255, 0.08),
-                text_primary: rgba(244, 244, 248, 1.0),
-                text_secondary: rgba(168, 174, 188, 1.0),
-                text_placeholder: rgba(128, 134, 148, 1.0),
-                accent: rgba(ar, ag, ab, 1.0),
-                selection_bg: rgba(ar, ag, ab, 0.30),
-                row_hover_bg: rgba(255, 255, 255, 0.09),
-                badge_bg: rgba(255, 255, 255, 0.08),
-                badge_text: rgba(ar, ag, ab, 1.0),
-            }
+        // Resolve accent RGB: [theme.colors].accent > [theme].accent > preset.accent
+        let (ar, ag, ab) = if let Some(c) = theme
+            .colors
+            .accent
+            .as_deref()
+            .and_then(parse_hex_rgba)
+        {
+            (c.r, c.g, c.b)
+        } else if theme.accent.eq_ignore_ascii_case("system") {
+            autostart::system_accent_rgb().unwrap_or(preset.accent)
+        } else if theme.accent.eq_ignore_ascii_case("preset") || theme.accent.trim().is_empty() {
+            preset.accent
         } else {
-            Self {
-                bg: rgba(246, 247, 251, alpha),
-                divider: rgba(0, 0, 0, 0.09),
-                text_primary: rgba(24, 26, 32, 1.0),
-                text_secondary: rgba(96, 102, 116, 1.0),
-                text_placeholder: rgba(132, 138, 152, 1.0),
-                accent: rgba(ar, ag, ab, 1.0),
-                selection_bg: rgba(ar, ag, ab, 0.22),
-                row_hover_bg: rgba(0, 0, 0, 0.06),
-                badge_bg: rgba(0, 0, 0, 0.06),
-                badge_text: rgba(ar, ag, ab, 1.0),
-            }
+            parse_hex_rgb(&theme.accent).unwrap_or(preset.accent)
+        };
+
+        // Resolve background solid or 2-stop diagonal gradient
+        let (bg_start, bg_end) = if let Some(ref grad) = theme.colors.bg_gradient {
+            let s = parse_bg_hex(&grad[0], base_alpha)
+                .unwrap_or_else(|| rgba(preset.bg_start.0, preset.bg_start.1, preset.bg_start.2, base_alpha));
+            let e = parse_bg_hex(&grad[1], base_alpha);
+            (s, e)
+        } else if let Some(ref bg_hex) = theme.colors.bg {
+            let s = parse_bg_hex(bg_hex, base_alpha)
+                .unwrap_or_else(|| rgba(preset.bg_start.0, preset.bg_start.1, preset.bg_start.2, base_alpha));
+            (s, None)
+        } else {
+            let s = rgba(
+                preset.bg_start.0,
+                preset.bg_start.1,
+                preset.bg_start.2,
+                base_alpha,
+            );
+            let e = preset
+                .bg_end
+                .map(|(r, g, b)| rgba(r, g, b, base_alpha));
+            (s, e)
+        };
+
+        let border = to_d2d(
+            theme
+                .colors
+                .border
+                .as_deref()
+                .and_then(parse_hex_rgba)
+                .unwrap_or(preset.border),
+        );
+        let text_primary = to_d2d(
+            theme
+                .colors
+                .text
+                .as_deref()
+                .and_then(parse_hex_rgba)
+                .unwrap_or(preset.text),
+        );
+        let text_secondary = to_d2d(
+            theme
+                .colors
+                .subtext
+                .as_deref()
+                .and_then(parse_hex_rgba)
+                .unwrap_or(preset.subtext),
+        );
+        let text_placeholder = to_d2d(
+            theme
+                .colors
+                .placeholder
+                .as_deref()
+                .and_then(parse_hex_rgba)
+                .unwrap_or(preset.placeholder),
+        );
+
+        let custom_sel = theme
+            .colors
+            .selection_bg
+            .as_deref()
+            .and_then(parse_hex_rgba)
+            .map(to_d2d);
+
+        let row_hover_bg =
+            custom_sel.unwrap_or_else(|| rgba(ar, ag, ab, preset.row_selected_alpha));
+        let selection_bg = custom_sel
+            .unwrap_or_else(|| rgba(ar, ag, ab, (preset.row_selected_alpha + 0.14).min(0.36)));
+
+        let (divider, badge_bg, keycap_bg, keycap_border, panel_bg) = if preset.is_dark {
+            (
+                rgba(255, 255, 255, 0.07),
+                rgba(255, 255, 255, 0.06),
+                rgba(255, 255, 255, 0.075),
+                rgba(255, 255, 255, 0.15),
+                rgba(10, 12, 16, 0.58),
+            )
+        } else {
+            (
+                rgba(15, 23, 42, 0.08),
+                rgba(15, 23, 42, 0.055),
+                rgba(15, 23, 42, 0.065),
+                rgba(15, 23, 42, 0.14),
+                rgba(255, 255, 255, 0.68),
+            )
+        };
+
+        Self {
+            is_dark: preset.is_dark,
+            bg_start,
+            bg_end,
+            border,
+            divider,
+            text_primary,
+            text_secondary,
+            text_placeholder,
+            accent: rgba(ar, ag, ab, 1.0),
+            selection_bg,
+            row_hover_bg,
+            badge_bg,
+            badge_text: rgba(ar, ag, ab, 1.0),
+            keycap_bg,
+            keycap_border,
+            panel_bg,
         }
     }
+}
+
+fn parse_bg_hex(hex: &str, default_alpha: f32) -> Option<D2D1_COLOR_F> {
+    let parsed = parse_hex_rgba(hex)?;
+    let has_explicit_alpha = hex.trim().strip_prefix('#').map(|s| s.len() == 8).unwrap_or(false);
+    let alpha = if has_explicit_alpha {
+        parsed.a
+    } else {
+        default_alpha
+    };
+    Some(rgba(parsed.r, parsed.g, parsed.b, alpha))
+}
+
+fn to_d2d(c: RgbaColor) -> D2D1_COLOR_F {
+    rgba(c.r, c.g, c.b, c.a)
 }
 
 fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -148,6 +320,11 @@ fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
         b: f32::from(b) / 255.0,
         a,
     }
+}
+
+fn scale_alpha(mut c: D2D1_COLOR_F, fade: f32) -> D2D1_COLOR_F {
+    c.a = (c.a * fade).clamp(0.0, 1.0);
+    c
 }
 
 pub struct Renderer {
@@ -162,10 +339,12 @@ pub struct Renderer {
     _dcomp_target: IDCompositionTarget,
     _dcomp_visual: IDCompositionVisual,
     target_bitmap: Option<ID2D1Bitmap1>,
+    stroke_style: Option<ID2D1StrokeStyle>,
     fmt_input: IDWriteTextFormat,
     fmt_title: IDWriteTextFormat,
     fmt_subtitle: IDWriteTextFormat,
     fmt_badge: IDWriteTextFormat,
+    fmt_keycap: IDWriteTextFormat,
     fmt_footer: IDWriteTextFormat,
     fmt_mono: IDWriteTextFormat,
     phys_width: u32,
@@ -193,6 +372,8 @@ impl Renderer {
             let d2d_factory: ID2D1Factory1 =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
                     .map_err(|e| format!("D2D1CreateFactory failed: {e}"))?;
+
+            let stroke_style = icons::create_lucide_stroke_style(&d2d_factory);
 
             let d2d_device = d2d_factory
                 .CreateDevice(&dxgi_device)
@@ -278,6 +459,13 @@ impl Renderer {
                 10.5,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             )?;
+            let fmt_keycap = create_text_format(
+                &dwrite_factory,
+                "Segoe UI Variable",
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                11.0,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?;
             let fmt_footer = create_text_format(
                 &dwrite_factory,
                 "Segoe UI Variable",
@@ -285,7 +473,7 @@ impl Renderer {
                 11.5,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
             )?;
-            let fmt_mono = create_mono_panel_format(&dwrite_factory)?;
+            let fmt_mono = create_mono_panel_format(&dwrite_factory, "Cascadia Mono", 12.0)?;
 
             let mut renderer = Self {
                 hwnd,
@@ -299,10 +487,12 @@ impl Renderer {
                 _dcomp_target: dcomp_target,
                 _dcomp_visual: dcomp_visual,
                 target_bitmap: None,
+                stroke_style,
                 fmt_input,
                 fmt_title,
                 fmt_subtitle,
                 fmt_badge,
+                fmt_keycap,
                 fmt_footer,
                 fmt_mono,
                 phys_width,
@@ -341,6 +531,75 @@ impl Renderer {
             ) {
                 self.fmt_title = f;
             }
+            if let Ok(f) = create_text_format(
+                &self.dwrite_factory,
+                &theme.font_ui,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                (theme.font_size - 4.0).clamp(10.0, 20.0),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            ) {
+                self.fmt_subtitle = f;
+            }
+            if let Ok(f) = create_text_format(
+                &self.dwrite_factory,
+                &theme.font_ui,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                (theme.font_size - 4.5).clamp(10.0, 18.0),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            ) {
+                self.fmt_footer = f;
+            }
+            if let Ok(f) = create_text_format(
+                &self.dwrite_factory,
+                &theme.font_mono,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                10.5,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            ) {
+                self.fmt_badge = f;
+            }
+            if let Ok(f) = create_mono_panel_format(
+                &self.dwrite_factory,
+                &theme.font_mono,
+                (theme.font_size - 4.0).clamp(10.5, 20.0),
+            ) {
+                self.fmt_mono = f;
+            }
+        }
+    }
+
+    /// Converts a mouse click X coordinate (in logical DIPs) inside the search bar
+    /// into a UTF-16 caret index using DirectWrite `HitTestPoint`.
+    pub fn hit_test_input_caret(&self, state: &AppState, logical_x: f32, logical_w: f32) -> u32 {
+        let input_str = state.input.text();
+        if input_str.is_empty() {
+            return 0;
+        }
+        let (text_left, text_right) = search_bar_text_bounds(logical_w, state);
+        let text_w = (text_right - text_left).max(40.0);
+        let sb_h = state.config.layout.search_bar_height;
+        let rel_x = (logical_x - text_left).max(0.0);
+
+        let wide: Vec<u16> = input_str.encode_utf16().collect();
+        // SAFETY: DirectWrite CreateTextLayout + HitTestPoint on valid local buffers.
+        unsafe {
+            let Ok(layout) = self
+                .dwrite_factory
+                .CreateTextLayout(&wide, &self.fmt_input, text_w, sb_h)
+            else {
+                return wide.len() as u32;
+            };
+            let mut trailing = BOOL::default();
+            let mut inside = BOOL::default();
+            let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+            let _ = layout.HitTestPoint(
+                rel_x,
+                sb_h * 0.5,
+                &mut trailing,
+                &mut inside,
+                &mut metrics,
+            );
+            metrics.textPosition + if trailing.as_bool() { metrics.length } else { 0 }
         }
     }
 
@@ -381,11 +640,12 @@ impl Renderer {
     pub fn render(&mut self, state: &AppState) -> Result<bool, String> {
         let logical_w = self.phys_width as f32 * 96.0 / self.dpi;
         let logical_h = self.phys_height as f32 * 96.0 / self.dpi;
+        let fade = state.fade_alpha.clamp(0.0, 1.0);
 
         // SAFETY: Direct2D BeginDraw..EndDraw and DXGI Present + DirectComposition Commit.
         unsafe {
             // Pre-load icons lazily ONLY for currently visible rows before BeginDraw.
-            for item in &state.results {
+            for item in state.visible_results() {
                 if let IconRef::App {
                     cache_key,
                     apps_folder_id,
@@ -404,15 +664,23 @@ impl Renderer {
 
             let ctx = &self.d2d_context;
             ctx.BeginDraw();
-            ctx.Clear(Some(&self.palette.bg));
+            ctx.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
 
-            self.draw_search_bar(logical_w, state)?;
+            self.draw_background_and_border(logical_w, logical_h, fade)?;
+            self.draw_search_bar(logical_w, state, fade)?;
             if let Some(ref panel) = state.output_panel {
-                self.draw_output_panel(logical_w, panel)?;
+                self.draw_output_panel(logical_w, state, panel, fade)?;
             } else {
-                self.draw_results(logical_w, state)?;
+                self.draw_results(logical_w, state, fade)?;
             }
-            self.draw_footer(logical_w, logical_h, state)?;
+            if footer_is_visible(state) {
+                self.draw_footer(logical_w, logical_h, state, fade)?;
+            }
 
             let end_res = ctx.EndDraw(None, None);
             if let Err(err) = end_res {
@@ -534,72 +802,163 @@ impl Renderer {
         Ok(())
     }
 
-    unsafe fn make_brush(&self, color: D2D1_COLOR_F) -> Result<ID2D1SolidColorBrush, String> {
+    unsafe fn make_brush(
+        &self,
+        color: D2D1_COLOR_F,
+        fade: f32,
+    ) -> Result<ID2D1SolidColorBrush, String> {
+        let faded = scale_alpha(color, fade);
         unsafe {
             self.d2d_context
-                .CreateSolidColorBrush(&color, None)
+                .CreateSolidColorBrush(&faded, None)
                 .map_err(|e| format!("CreateSolidColorBrush failed: {e}"))
         }
     }
 
-    unsafe fn draw_search_bar(&self, width: f32, state: &AppState) -> Result<(), String> {
+    unsafe fn draw_background_and_border(
+        &self,
+        width: f32,
+        height: f32,
+        fade: f32,
+    ) -> Result<(), String> {
         unsafe {
             let ctx = &self.d2d_context;
-
-            // Left FOUR brand logo (embedded 64x64 PNG)
-            let accent_brush = self.make_brush(self.palette.accent)?;
-            let logo_rect = D2D_RECT_F {
-                left: 15.0,
-                top: 13.0,
-                right: 47.0,
-                bottom: 45.0,
+            let full_rect = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: width,
+                bottom: height,
             };
-            if let Some(ref logo) = self.logo_bitmap {
-                ctx.DrawBitmap(
-                    logo,
-                    Some(&logo_rect),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    None,
-                    None,
-                );
-            } else {
-                let badge_rect = D2D1_ROUNDED_RECT {
-                    rect: logo_rect,
-                    radiusX: 7.0,
-                    radiusY: 7.0,
+
+            if let Some(end_color) = self.palette.bg_end {
+                let rt: ID2D1RenderTarget = ctx
+                    .cast()
+                    .map_err(|e| format!("Cast ID2D1RenderTarget failed: {e}"))?;
+                let stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: scale_alpha(self.palette.bg_start, fade),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: scale_alpha(end_color, fade),
+                    },
+                ];
+                let stop_col = rt
+                    .CreateGradientStopCollection(
+                        &stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    )
+                    .map_err(|e| format!("CreateGradientStopCollection failed: {e}"))?;
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { x: 0.0, y: 0.0 },
+                    endPoint: Vector2 {
+                        x: width,
+                        y: height,
+                    },
                 };
-                let badge_bg = self.make_brush(self.palette.badge_bg)?;
-                ctx.FillRoundedRectangle(&badge_rect, &badge_bg);
-                let glyph = to_wide_null("4");
-                ctx.DrawText(
-                    &glyph[..glyph.len() - 1],
-                    &self.fmt_badge,
-                    &badge_rect.rect,
-                    &accent_brush,
-                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                );
+                let grad_brush = ctx
+                    .CreateLinearGradientBrush(&props, None, &stop_col)
+                    .map_err(|e| format!("CreateLinearGradientBrush failed: {e}"))?;
+                ctx.FillRectangle(&full_rect, &grad_brush);
+            } else {
+                let bg_brush = self.make_brush(self.palette.bg_start, fade)?;
+                ctx.FillRectangle(&full_rect, &bg_brush);
             }
 
-            let mut text_left = 58.0;
+            // Crisp 1px specular glass border around the Windows 11 rounded window frame
+            let border_brush = self.make_brush(self.palette.border, fade)?;
+            let inner_border = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: (width - 0.5).max(1.0),
+                    bottom: (height - 0.5).max(1.0),
+                },
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            ctx.DrawRoundedRectangle(&inner_border, &border_brush, 1.0, None);
+        }
+        Ok(())
+    }
+
+    unsafe fn draw_search_bar(
+        &self,
+        width: f32,
+        state: &AppState,
+        fade: f32,
+    ) -> Result<(), String> {
+        unsafe {
+            let ctx = &self.d2d_context;
+            let sb_h = state.config.layout.search_bar_height;
+            let pad_x = state.config.layout.padding_x;
+            let accent_brush = self.make_brush(self.palette.accent, fade)?;
+
+            // Optional Left FOUR brand logo (embedded 64x64 PNG)
+            if state.config.layout.show_logo {
+                let logo_size = 32.0;
+                let logo_top = (sb_h - logo_size) * 0.5;
+                let logo_rect = D2D_RECT_F {
+                    left: pad_x,
+                    top: logo_top,
+                    right: pad_x + logo_size,
+                    bottom: logo_top + logo_size,
+                };
+                if let Some(ref logo) = self.logo_bitmap {
+                    ctx.DrawBitmap(
+                        logo,
+                        Some(&logo_rect),
+                        fade,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                } else {
+                    let badge_rect = D2D1_ROUNDED_RECT {
+                        rect: logo_rect,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    let badge_bg = self.make_brush(self.palette.badge_bg, fade)?;
+                    ctx.FillRoundedRectangle(&badge_rect, &badge_bg);
+                    let glyph = to_wide_null("4");
+                    ctx.DrawText(
+                        &glyph[..glyph.len() - 1],
+                        &self.fmt_badge,
+                        &badge_rect.rect,
+                        &accent_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+
+            let mut chip_left = if state.config.layout.show_logo {
+                pad_x + 42.0
+            } else {
+                pad_x + 4.0
+            };
+
             if let Some(ref img) = state.attached_image {
                 let chip_label = img.chip_label();
                 let chip_w = 34.0 + (chip_label.len() as f32 * 7.2) + 12.0;
+                let chip_h = 32.0;
+                let chip_top = (sb_h - chip_h) * 0.5;
                 let chip_rect = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
-                        left: text_left,
-                        top: 13.0,
-                        right: text_left + chip_w,
-                        bottom: SEARCH_BAR_HEIGHT - 13.0,
+                        left: chip_left,
+                        top: chip_top,
+                        right: chip_left + chip_w,
+                        bottom: chip_top + chip_h,
                     },
                     radiusX: 7.0,
                     radiusY: 7.0,
                 };
-                let chip_bg = self.make_brush(self.palette.selection_bg)?;
+                let chip_bg = self.make_brush(self.palette.selection_bg, fade)?;
                 ctx.FillRoundedRectangle(&chip_rect, &chip_bg);
 
-                // Draw crisp 24x24 thumbnail bitmap inside the chip.
                 let props = D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: D2D1_PIXEL_FORMAT {
                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -620,15 +979,15 @@ impl Renderer {
                     &props,
                 ) {
                     let thumb_rect = D2D_RECT_F {
-                        left: text_left + 4.0,
-                        top: 17.0,
-                        right: text_left + 28.0,
-                        bottom: 41.0,
+                        left: chip_left + 4.0,
+                        top: chip_top + 4.0,
+                        right: chip_left + 28.0,
+                        bottom: chip_top + 28.0,
                     };
                     ctx.DrawBitmap(
                         &thumb_bmp,
                         Some(&thumb_rect),
-                        1.0,
+                        fade,
                         D2D1_INTERPOLATION_MODE_LINEAR,
                         None,
                         None,
@@ -636,176 +995,264 @@ impl Renderer {
                 }
 
                 let label_w = to_wide_null(&chip_label);
-                let label_brush = self.make_brush(self.palette.text_primary)?;
+                let label_brush = self.make_brush(self.palette.text_primary, fade)?;
                 ctx.DrawText(
                     &label_w[..label_w.len() - 1],
                     &self.fmt_badge,
                     &D2D_RECT_F {
-                        left: text_left + 30.0,
-                        top: 13.0,
-                        right: text_left + chip_w - 4.0,
-                        bottom: SEARCH_BAR_HEIGHT - 13.0,
+                        left: chip_left + 30.0,
+                        top: chip_top,
+                        right: chip_left + chip_w - 4.0,
+                        bottom: chip_top + chip_h,
                     },
                     &label_brush,
-                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
                 );
 
-                text_left += chip_w + 10.0;
+                chip_left += chip_w + 10.0;
             }
-            let text_right = width - 18.0;
+
+            let text_left = chip_left;
+            let text_right = (width - pad_x - 2.0).max(text_left + 40.0);
             let text_w = (text_right - text_left).max(40.0);
+            let caret_pad = ((sb_h - 26.0) * 0.5).max(10.0);
 
             let input_str = state.input.text();
             if input_str.is_empty() {
                 let ph_str = if state.attached_image.is_some() {
                     "Image attached — /qr, /lens, /ocr, /save, /copy..."
                 } else {
-                    "Type to search apps, > cmd, = math, /help..."
+                    "Search apps, > cmd, = math, /help..."
                 };
                 let placeholder = to_wide_null(ph_str);
-                let ph_brush = self.make_brush(self.palette.text_placeholder)?;
+                let ph_brush = self.make_brush(self.palette.text_placeholder, fade)?;
                 let rect = D2D_RECT_F {
                     left: text_left,
                     top: 0.0,
                     right: text_right,
-                    bottom: SEARCH_BAR_HEIGHT,
+                    bottom: sb_h,
                 };
                 ctx.DrawText(
                     &placeholder[..placeholder.len() - 1],
                     &self.fmt_input,
                     &rect,
                     &ph_brush,
-                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
                 );
 
-                // Blinking caret at x = text_left
                 if state.caret_visible {
-                    let caret_rect = D2D_RECT_F {
-                        left: text_left,
-                        top: 15.0,
-                        right: text_left + 2.0,
-                        bottom: SEARCH_BAR_HEIGHT - 15.0,
+                    let caret_rect = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: text_left,
+                            top: caret_pad,
+                            right: text_left + 2.0,
+                            bottom: sb_h - caret_pad,
+                        },
+                        radiusX: 1.0,
+                        radiusY: 1.0,
                     };
-                    ctx.FillRectangle(&caret_rect, &accent_brush);
+                    ctx.FillRoundedRectangle(&caret_rect, &accent_brush);
                 }
             } else {
                 let wide: Vec<u16> = input_str.encode_utf16().collect();
                 let layout: IDWriteTextLayout = self
                     .dwrite_factory
-                    .CreateTextLayout(&wide, &self.fmt_input, text_w, SEARCH_BAR_HEIGHT)
+                    .CreateTextLayout(&wide, &self.fmt_input, text_w, sb_h)
                     .map_err(|e| format!("CreateTextLayout failed: {e}"))?;
 
-                // Draw selection highlight behind text if active.
                 if let Some(sel) = state.input.selection_utf16() {
                     let x1 = hit_test_x(&layout, sel.start);
                     let x2 = hit_test_x(&layout, sel.end);
+                    let sel_pad = ((sb_h - 32.0) * 0.5).max(8.0);
                     let sel_rect = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: text_left + x1.min(x2),
-                            top: 13.0,
+                            top: sel_pad,
                             right: text_left + x1.max(x2),
-                            bottom: SEARCH_BAR_HEIGHT - 13.0,
+                            bottom: sb_h - sel_pad,
                         },
-                        radiusX: 4.0,
-                        radiusY: 4.0,
+                        radiusX: 5.0,
+                        radiusY: 5.0,
                     };
-                    let sel_brush = self.make_brush(self.palette.selection_bg)?;
+                    let sel_brush = self.make_brush(self.palette.selection_bg, fade)?;
                     ctx.FillRoundedRectangle(&sel_rect, &sel_brush);
                 }
 
-                // Draw the input text.
-                let text_brush = self.make_brush(self.palette.text_primary)?;
+                let text_brush = self.make_brush(self.palette.text_primary, fade)?;
                 ctx.DrawTextLayout(
-                    windows_numerics::Vector2 {
+                    Vector2 {
                         x: text_left,
                         y: 0.0,
                     },
                     &layout,
                     &text_brush,
-                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 );
 
-                // Draw blinking caret at exact DirectWrite caret x-coordinate.
                 if state.caret_visible {
                     let caret_x = text_left + hit_test_x(&layout, state.input.caret_utf16_index());
                     let clamped_x = caret_x.min(text_right - 2.0);
-                    let caret_rect = D2D_RECT_F {
-                        left: clamped_x,
-                        top: 15.0,
-                        right: clamped_x + 2.0,
-                        bottom: SEARCH_BAR_HEIGHT - 15.0,
+                    let caret_rect = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: clamped_x,
+                            top: caret_pad,
+                            right: clamped_x + 2.0,
+                            bottom: sb_h - caret_pad,
+                        },
+                        radiusX: 1.0,
+                        radiusY: 1.0,
                     };
-                    ctx.FillRectangle(&caret_rect, &accent_brush);
+                    ctx.FillRoundedRectangle(&caret_rect, &accent_brush);
                 }
             }
 
-            // Divider line under search bar.
-            let divider_brush = self.make_brush(self.palette.divider)?;
-            ctx.FillRectangle(
-                &D2D_RECT_F {
-                    left: 12.0,
-                    top: SEARCH_BAR_HEIGHT,
-                    right: width - 12.0,
-                    bottom: SEARCH_BAR_HEIGHT + 1.0,
-                },
-                &divider_brush,
-            );
+            // Hairline divider ONLY when expanded below the search bar
+            let has_below = state.output_panel.is_some() || !state.visible_results().is_empty();
+            if has_below {
+                let divider_brush = self.make_brush(self.palette.divider, fade)?;
+                ctx.FillRectangle(
+                    &D2D_RECT_F {
+                        left: pad_x,
+                        top: sb_h,
+                        right: width - pad_x,
+                        bottom: sb_h + 1.0,
+                    },
+                    &divider_brush,
+                );
+            }
         }
         Ok(())
     }
 
-    unsafe fn draw_results(&self, width: f32, state: &AppState) -> Result<(), String> {
-        if state.results.is_empty() {
+    /// Draws a modern rounded keycap pill right-aligned at `right_x` and returns the pill's left X.
+    unsafe fn draw_keycap(
+        &self,
+        right_x: f32,
+        center_y: f32,
+        label: &str,
+        fade: f32,
+    ) -> Result<f32, String> {
+        unsafe {
+            let char_count = label.chars().count() as f32;
+            let pill_w = (char_count * 7.0 + 13.0).max(24.0);
+            let pill_h = 21.0;
+            let left = right_x - pill_w;
+            let top = center_y - pill_h * 0.5;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left,
+                    top,
+                    right: right_x,
+                    bottom: top + pill_h,
+                },
+                radiusX: 5.5,
+                radiusY: 5.5,
+            };
+            let bg = self.make_brush(self.palette.keycap_bg, fade)?;
+            let border = self.make_brush(self.palette.keycap_border, fade)?;
+            let text_brush = self.make_brush(self.palette.text_secondary, fade)?;
+
+            self.d2d_context.FillRoundedRectangle(&rr, &bg);
+            self.d2d_context
+                .DrawRoundedRectangle(&rr, &border, 1.0, None);
+
+            let wide = to_wide_null(label);
+            self.d2d_context.DrawText(
+                &wide[..wide.len() - 1],
+                &self.fmt_keycap,
+                &rr.rect,
+                &text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            Ok(left)
+        }
+    }
+
+    unsafe fn draw_results(
+        &self,
+        width: f32,
+        state: &AppState,
+        fade: f32,
+    ) -> Result<(), String> {
+        let vis = state.visible_results();
+        if vis.is_empty() {
             return Ok(());
         }
         unsafe {
             let ctx = &self.d2d_context;
-            let title_brush = self.make_brush(self.palette.text_primary)?;
-            let sub_brush = self.make_brush(self.palette.text_secondary)?;
-            let hover_brush = self.make_brush(self.palette.row_hover_bg)?;
-            let accent_brush = self.make_brush(self.palette.accent)?;
-            let badge_bg = self.make_brush(self.palette.badge_bg)?;
-            let badge_text = self.make_brush(self.palette.badge_text)?;
+            let sb_h = state.config.layout.search_bar_height;
+            let row_h = state.config.layout.row_height;
+            let pad_x = state.config.layout.padding_x;
+            let icon_sz = state.config.layout.icon_size;
+            let badge_mode = state.config.layout.badge_style.to_ascii_lowercase();
 
-            let mut y = SEARCH_BAR_HEIGHT + 1.0 + LIST_PADDING_Y;
+            let title_brush = self.make_brush(self.palette.text_primary, fade)?;
+            let sub_brush = self.make_brush(self.palette.text_secondary, fade)?;
+            let hover_brush = self.make_brush(self.palette.row_hover_bg, fade)?;
+            let sel_border_brush = self.make_brush(
+                rgba(
+                    (self.palette.accent.r * 255.0) as u8,
+                    (self.palette.accent.g * 255.0) as u8,
+                    (self.palette.accent.b * 255.0) as u8,
+                    if self.palette.is_dark { 0.28 } else { 0.22 },
+                ),
+                fade,
+            )?;
+            let accent_brush = self.make_brush(self.palette.accent, fade)?;
+            let badge_bg = self.make_brush(self.palette.badge_bg, fade)?;
+            let badge_text = self.make_brush(self.palette.badge_text, fade)?;
 
-            for (idx, item) in state.results.iter().enumerate() {
-                let is_selected = idx == state.selected_index;
+            let any_app_icon = vis
+                .iter()
+                .any(|it| matches!(it.icon, IconRef::App { .. }));
+
+            let mut y = sb_h + 1.0 + LIST_PADDING_Y;
+
+            for (vis_idx, item) in vis.iter().enumerate() {
+                let abs_idx = state.scroll_offset + vis_idx;
+                let is_selected = abs_idx == state.selected_index;
+                let pill_margin = (pad_x - 6.0).max(6.0);
+
                 if is_selected {
                     let row_pill = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
-                            left: 10.0,
-                            top: y + 2.0,
-                            right: width - 10.0,
-                            bottom: y + RESULT_ROW_HEIGHT - 2.0,
+                            left: pill_margin,
+                            top: y + 1.5,
+                            right: width - pill_margin,
+                            bottom: y + row_h - 1.5,
                         },
-                        radiusX: 8.0,
-                        radiusY: 8.0,
+                        radiusX: 9.0,
+                        radiusY: 9.0,
                     };
                     ctx.FillRoundedRectangle(&row_pill, &hover_brush);
+                    ctx.DrawRoundedRectangle(&row_pill, &sel_border_brush, 1.0, None);
 
-                    // Windows 11 style accent indicator bar on the left edge of selected row.
+                    // Sleek vertical accent bar on the left of the floating selection pill
+                    let bar_pad = (row_h * 0.28).clamp(10.0, 16.0);
                     let indicator = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
-                            left: 14.0,
-                            top: y + 14.0,
-                            right: 17.5,
-                            bottom: y + RESULT_ROW_HEIGHT - 14.0,
+                            left: pill_margin + 4.0,
+                            top: y + bar_pad,
+                            right: pill_margin + 7.2,
+                            bottom: y + row_h - bar_pad,
                         },
-                        radiusX: 2.0,
-                        radiusY: 2.0,
+                        radiusX: 1.6,
+                        radiusY: 1.6,
                     };
                     ctx.FillRoundedRectangle(&indicator, &accent_brush);
                 }
 
-                // Crisp lazy app icon if available, otherwise rounded badge fallback.
+                // Icon / Badge slot
+                let icon_left = pill_margin + 14.0;
+                let icon_top = y + (row_h - icon_sz) * 0.5;
                 let icon_rect = D2D_RECT_F {
-                    left: 26.0,
-                    top: y + 10.0,
-                    right: 58.0,
-                    bottom: y + RESULT_ROW_HEIGHT - 10.0,
+                    left: icon_left,
+                    top: icon_top,
+                    right: icon_left + icon_sz,
+                    bottom: icon_top + icon_sz,
                 };
 
                 let mut drew_bitmap = false;
@@ -814,7 +1261,7 @@ impl Renderer {
                         ctx.DrawBitmap(
                             bitmap,
                             Some(&icon_rect),
-                            1.0,
+                            fade,
                             D2D1_INTERPOLATION_MODE_LINEAR,
                             None,
                             None,
@@ -823,96 +1270,165 @@ impl Renderer {
                     }
                 }
 
-                if !drew_bitmap {
-                    let icon_pill = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: 24.0,
-                            top: y + 10.0,
-                            right: 60.0,
-                            bottom: y + RESULT_ROW_HEIGHT - 10.0,
-                        },
-                        radiusX: 7.0,
-                        radiusY: 7.0,
-                    };
-                    ctx.FillRoundedRectangle(&icon_pill, &badge_bg);
+                let text_x = if badge_mode == "none" && !any_app_icon {
+                    pill_margin + 16.0
+                } else {
+                    if !drew_bitmap && badge_mode != "none" {
+                        let tag = match &item.icon {
+                            IconRef::Builtin(label) => *label,
+                            IconRef::App { .. } => "APP",
+                            IconRef::None => "SPARK",
+                        };
 
-                    let badge_label = match &item.icon {
-                        IconRef::Builtin(label) => *label,
-                        IconRef::App { .. } => "APP",
-                        IconRef::None => "•",
-                    };
-                    let badge_w = to_wide_null(badge_label);
-                    ctx.DrawText(
-                        &badge_w[..badge_w.len() - 1],
-                        &self.fmt_badge,
-                        &icon_pill.rect,
-                        &badge_text,
-                        windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
-                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                    );
+                        if badge_mode == "text" {
+                            let pill_w = (icon_sz + 8.0).max(34.0);
+                            let pill_h = (icon_sz + 2.0).min(row_h - 10.0);
+                            let pt = y + (row_h - pill_h) * 0.5;
+                            let icon_pill = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: icon_left - 2.0,
+                                    top: pt,
+                                    right: icon_left - 2.0 + pill_w,
+                                    bottom: pt + pill_h,
+                                },
+                                radiusX: 7.0,
+                                radiusY: 7.0,
+                            };
+                            ctx.FillRoundedRectangle(&icon_pill, &badge_bg);
+                            let badge_w = to_wide_null(tag);
+                            ctx.DrawText(
+                                &badge_w[..badge_w.len() - 1],
+                                &self.fmt_badge,
+                                &icon_pill.rect,
+                                &badge_text,
+                                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        } else {
+                            // Crisp native Direct2D Lucide vector icon inside a soft squircle container
+                            let box_sz = (icon_sz + 4.0).min(row_h - 8.0);
+                            let bt = y + (row_h - box_sz) * 0.5;
+                            let bl = icon_left + (icon_sz - box_sz) * 0.5;
+                            let container = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: bl,
+                                    top: bt,
+                                    right: bl + box_sz,
+                                    bottom: bt + box_sz,
+                                },
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            };
+                            ctx.FillRoundedRectangle(&container, &badge_bg);
+
+                            let inset = (box_sz * 0.19).clamp(4.5, 7.0);
+                            let vec_bounds = D2D_RECT_F {
+                                left: bl + inset,
+                                top: bt + inset,
+                                right: bl + box_sz - inset,
+                                bottom: bt + box_sz - inset,
+                            };
+                            let icon_brush = if is_selected {
+                                &accent_brush
+                            } else {
+                                &sub_brush
+                            };
+                            icons::draw_lucide_icon(
+                                ctx,
+                                tag,
+                                vec_bounds,
+                                icon_brush,
+                                self.stroke_style.as_ref(),
+                            );
+                        }
+                    }
+                    icon_left + icon_sz + 14.0
+                };
+
+                // Keycap pills on the right edge of the selected row
+                let mut text_right = width - pill_margin - 14.0;
+                if is_selected {
+                    let cy = y + row_h * 0.5;
+                    let left_enter = self.draw_keycap(text_right, cy, "↵", fade)?;
+                    text_right = left_enter - 8.0;
+                    if item.secondary.is_some() && width >= 540.0 {
+                        let left_sec = self.draw_keycap(text_right + 2.0, cy, "⇧↵", fade)?;
+                        text_right = left_sec - 8.0;
+                    }
                 }
 
-                // Title
-                let title_w = to_wide_null(&item.title);
-                let title_rect = D2D_RECT_F {
-                    left: 72.0,
-                    top: y + 6.0,
-                    right: width - 92.0,
-                    bottom: y + 27.0,
-                };
-                ctx.DrawText(
-                    &title_w[..title_w.len() - 1],
-                    &self.fmt_title,
-                    &title_rect,
-                    &title_brush,
-                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                );
+                let text_box_w = (text_right - text_x).max(40.0);
+                let content_h = 38.0_f32.min(row_h - 6.0);
+                let content_top = y + (row_h - content_h) * 0.5;
+
+                // Title with DirectWrite fuzzy-matched character highlighting (Bold + Accent color)
+                let title_wide: Vec<u16> = item.title.encode_utf16().collect();
+                let title_len = title_wide.len() as u32;
+                if title_len > 0 {
+                    let title_layout = self
+                        .dwrite_factory
+                        .CreateTextLayout(&title_wide, &self.fmt_title, text_box_w, 20.0)
+                        .map_err(|e| format!("CreateTextLayout(title) failed: {e}"))?;
+
+                    apply_match_highlights(&title_layout, &item.match_indices, title_len, &accent_brush);
+
+                    ctx.DrawTextLayout(
+                        Vector2 {
+                            x: text_x,
+                            y: content_top,
+                        },
+                        &title_layout,
+                        &title_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
 
                 // Subtitle
-                let sub_w = to_wide_null(&item.subtitle);
-                let sub_rect = D2D_RECT_F {
-                    left: 72.0,
-                    top: y + 26.0,
-                    right: width - 92.0,
-                    bottom: y + RESULT_ROW_HEIGHT - 4.0,
-                };
-                ctx.DrawText(
-                    &sub_w[..sub_w.len() - 1],
-                    &self.fmt_subtitle,
-                    &sub_rect,
-                    &sub_brush,
-                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                );
-
-                // Right-aligned Enter hint on selected row
-                if is_selected {
-                    let hint_w = to_wide_null("↵ Enter");
-                    let hint_rect = D2D_RECT_F {
-                        left: width - 86.0,
-                        top: y,
-                        right: width - 20.0,
-                        bottom: y + RESULT_ROW_HEIGHT,
+                if !item.subtitle.is_empty() {
+                    let sub_w = to_wide_null(&item.subtitle);
+                    let sub_rect = D2D_RECT_F {
+                        left: text_x,
+                        top: content_top + 19.0,
+                        right: text_right,
+                        bottom: content_top + content_h + 2.0,
                     };
-                    let fmt_right = create_text_format(
-                        &self.dwrite_factory,
-                        "Segoe UI Variable",
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        11.5,
-                        DWRITE_TEXT_ALIGNMENT_TRAILING,
-                    )?;
                     ctx.DrawText(
-                        &hint_w[..hint_w.len() - 1],
-                        &fmt_right,
-                        &hint_rect,
+                        &sub_w[..sub_w.len() - 1],
+                        &self.fmt_subtitle,
+                        &sub_rect,
                         &sub_brush,
-                        windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
-                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
                     );
                 }
 
-                y += RESULT_ROW_HEIGHT;
+                y += row_h;
+            }
+
+            // Minimal 3px rounded scrollbar thumb when total matches exceed viewport
+            let total = state.results.len();
+            if total > vis.len() {
+                let track_top = sb_h + 1.0 + LIST_PADDING_Y + 4.0;
+                let track_h = ((vis.len() as f32) * row_h - 8.0).max(24.0);
+                let thumb_h = ((vis.len() as f32 / total as f32) * track_h).max(20.0);
+                let max_off = (total - vis.len()).max(1) as f32;
+                let ratio = (state.scroll_offset as f32 / max_off).clamp(0.0, 1.0);
+                let thumb_top = track_top + ratio * (track_h - thumb_h);
+
+                let mut sb_col = self.palette.text_secondary;
+                sb_col.a *= 0.36;
+                let thumb_brush = self.make_brush(sb_col, fade)?;
+                let thumb = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: width - 6.5,
+                        top: thumb_top,
+                        right: width - 3.5,
+                        bottom: thumb_top + thumb_h,
+                    },
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                };
+                ctx.FillRoundedRectangle(&thumb, &thumb_brush);
             }
         }
         Ok(())
@@ -921,73 +1437,124 @@ impl Renderer {
     unsafe fn draw_output_panel(
         &self,
         width: f32,
+        state: &AppState,
         panel: &crate::app::OutputPanel,
+        fade: f32,
     ) -> Result<(), String> {
         unsafe {
             let ctx = &self.d2d_context;
-            let top = SEARCH_BAR_HEIGHT + 1.0;
+            let sb_h = state.config.layout.search_bar_height;
+            let pad_x = state.config.layout.padding_x;
+            let top = sb_h + 1.0;
 
             let card = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
-                    left: 14.0,
+                    left: pad_x - 2.0,
                     top: top + 10.0,
-                    right: width - 14.0,
+                    right: width - (pad_x - 2.0),
                     bottom: top + OUTPUT_PANEL_HEIGHT - 10.0,
                 },
-                radiusX: 8.0,
-                radiusY: 8.0,
+                radiusX: 9.0,
+                radiusY: 9.0,
             };
-            let bg_brush = self.make_brush(rgba(14, 15, 19, 0.72))?;
-            let accent_brush = self.make_brush(self.palette.accent)?;
-            let text_brush = self.make_brush(self.palette.text_primary)?;
+            let bg_brush = self.make_brush(self.palette.panel_bg, fade)?;
+            let border_brush = self.make_brush(self.palette.divider, fade)?;
+            let accent_brush = self.make_brush(self.palette.accent, fade)?;
+            let text_brush = self.make_brush(self.palette.text_primary, fade)?;
             ctx.FillRoundedRectangle(&card, &bg_brush);
+            ctx.DrawRoundedRectangle(&card, &border_brush, 1.0, None);
+
+            // Keycap hints in top-right of panel header
+            let header_cy = top + 27.0;
+            let esc_left = self.draw_keycap(card.rect.right - 12.0, header_cy, "Esc", fade)?;
+            let copy_left = self.draw_keycap(esc_left - 6.0, header_cy, "↵ Copy", fade)?;
 
             let title_w = to_wide_null(&panel.title);
             let title_rect = D2D_RECT_F {
-                left: 26.0,
-                top: top + 16.0,
-                right: width - 26.0,
-                bottom: top + 40.0,
+                left: card.rect.left + 14.0,
+                top: top + 15.0,
+                right: (copy_left - 10.0).max(card.rect.left + 60.0),
+                bottom: top + 39.0,
             };
             ctx.DrawText(
                 &title_w[..title_w.len() - 1],
                 &self.fmt_title,
                 &title_rect,
                 &accent_brush,
-                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
             );
 
-            let body_w = to_wide_null(&panel.body);
+            let visible_body: String = panel
+                .body
+                .lines()
+                .skip(panel.scroll_line)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let body_w = to_wide_null(&visible_body);
             let body_rect = D2D_RECT_F {
-                left: 26.0,
+                left: card.rect.left + 14.0,
                 top: top + 44.0,
-                right: width - 26.0,
-                bottom: top + OUTPUT_PANEL_HEIGHT - 16.0,
+                right: card.rect.right - 16.0,
+                bottom: top + OUTPUT_PANEL_HEIGHT - 18.0,
             };
             ctx.DrawText(
                 &body_w[..body_w.len() - 1],
                 &self.fmt_mono,
                 &body_rect,
                 &text_brush,
-                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
             );
+
+            // Minimal 3px scrollbar thumb inside the output panel when scrollable
+            let total_lines = panel.line_count();
+            if total_lines > PANEL_VISIBLE_LINES {
+                let track_top = top + 44.0;
+                let track_h = (OUTPUT_PANEL_HEIGHT - 64.0).max(30.0);
+                let ratio_h = (PANEL_VISIBLE_LINES as f32 / total_lines as f32).clamp(0.08, 0.9);
+                let thumb_h = (track_h * ratio_h).max(18.0);
+                let max_scroll = total_lines.saturating_sub(4).max(1) as f32;
+                let scroll_ratio = (panel.scroll_line as f32 / max_scroll).clamp(0.0, 1.0);
+                let thumb_top = track_top + scroll_ratio * (track_h - thumb_h);
+
+                let mut sb_col = self.palette.text_secondary;
+                sb_col.a *= 0.38;
+                let thumb_brush = self.make_brush(sb_col, fade)?;
+                let thumb = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: card.rect.right - 7.0,
+                        top: thumb_top,
+                        right: card.rect.right - 4.0,
+                        bottom: thumb_top + thumb_h,
+                    },
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                };
+                ctx.FillRoundedRectangle(&thumb, &thumb_brush);
+            }
         }
         Ok(())
     }
 
-    unsafe fn draw_footer(&self, width: f32, height: f32, state: &AppState) -> Result<(), String> {
+    unsafe fn draw_footer(
+        &self,
+        width: f32,
+        height: f32,
+        state: &AppState,
+        fade: f32,
+    ) -> Result<(), String> {
         unsafe {
             let ctx = &self.d2d_context;
+            let pad_x = state.config.layout.padding_x;
             let top = height - FOOTER_HEIGHT;
 
-            let divider_brush = self.make_brush(self.palette.divider)?;
+            let divider_brush = self.make_brush(self.palette.divider, fade)?;
             ctx.FillRectangle(
                 &D2D_RECT_F {
-                    left: 12.0,
+                    left: pad_x,
                     top,
-                    right: width - 12.0,
+                    right: width - pad_x,
                     bottom: top + 1.0,
                 },
                 &divider_brush,
@@ -998,34 +1565,67 @@ impl Renderer {
             } else if let Some(msg) = state.status_message.as_deref() {
                 (msg, false)
             } else if state.output_panel.is_some() {
-                ("Enter Copy Output · Esc Close Panel", false)
+                ("↑↓ / Wheel Scroll · Enter Copy Output · Esc Close", false)
             } else {
                 (
-                    "↑↓ Navigate · Enter Open · Shift+Enter Secondary · Tab Complete · /help",
+                    "↑↓ / Mouse Navigate · Enter Open · Shift+Enter Secondary · Tab Complete · /help",
                     false,
                 )
             };
             let wide = to_wide_null(footer_text);
             let brush = if is_error {
-                self.make_brush(rgba(255, 110, 110, 1.0))?
+                self.make_brush(rgba(255, 110, 110, 1.0), fade)?
             } else {
-                self.make_brush(self.palette.text_secondary)?
+                self.make_brush(self.palette.text_secondary, fade)?
             };
             ctx.DrawText(
                 &wide[..wide.len() - 1],
                 &self.fmt_footer,
                 &D2D_RECT_F {
-                    left: 16.0,
+                    left: pad_x,
                     top: top + 1.0,
-                    right: width - 16.0,
+                    right: width - pad_x,
                     bottom: height,
                 },
                 &brush,
-                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
             );
         }
         Ok(())
+    }
+}
+
+/// Coalesces contiguous UTF-16 match indices into runs and applies Bold + Accent brush on `layout`.
+unsafe fn apply_match_highlights(
+    layout: &IDWriteTextLayout,
+    indices: &[u32],
+    max_utf16_len: u32,
+    accent_brush: &ID2D1SolidColorBrush,
+) {
+    if indices.is_empty() || max_utf16_len == 0 {
+        return;
+    }
+    let mut i = 0;
+    while i < indices.len() {
+        let start = indices[i];
+        if start >= max_utf16_len {
+            break;
+        }
+        let mut end = start + 1;
+        while i + 1 < indices.len() && indices[i + 1] == end && end < max_utf16_len {
+            i += 1;
+            end += 1;
+        }
+        let range = DWRITE_TEXT_RANGE {
+            startPosition: start,
+            length: end - start,
+        };
+        unsafe {
+            let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
+            let _ = layout.SetDrawingEffect(accent_brush, range);
+        }
+        i += 1;
     }
 }
 
@@ -1041,8 +1641,8 @@ unsafe fn create_low_power_d3d11_device() -> Result<ID3D11Device, String> {
     unsafe {
         // Prefer low-power integrated GPU via IDXGIFactory6 when available.
         if let Ok(factory6) = CreateDXGIFactory1::<IDXGIFactory6>() {
-            if let Ok(adapter) =
-                factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)
+            if let Ok(adapter) = factory6
+                .EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)
             {
                 let mut device: Option<ID3D11Device> = None;
                 if D3D11CreateDevice(
@@ -1119,8 +1719,12 @@ unsafe fn create_text_format(
     }
 }
 
-unsafe fn create_mono_panel_format(factory: &IDWriteFactory) -> Result<IDWriteTextFormat, String> {
-    let font_w = to_wide_null("Cascadia Mono");
+unsafe fn create_mono_panel_format(
+    factory: &IDWriteFactory,
+    font_name: &str,
+    size: f32,
+) -> Result<IDWriteTextFormat, String> {
+    let font_w = to_wide_null(font_name);
     let locale_w = to_wide_null("en-us");
     unsafe {
         let fmt = factory
@@ -1130,10 +1734,10 @@ unsafe fn create_mono_panel_format(factory: &IDWriteFactory) -> Result<IDWriteTe
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                12.0,
+                size,
                 PCWSTR(locale_w.as_ptr()),
             )
-            .map_err(|e| format!("CreateTextFormat(Cascadia Mono) failed: {e}"))?;
+            .map_err(|e| format!("CreateTextFormat({font_name}) failed: {e}"))?;
         let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
