@@ -1,0 +1,45 @@
+# FOUR Launcher Configuration
+# Location: %APPDATA%\FOUR\config.toml
+# Changes apply automatically when you save this file (or run /reload).
+
+[general]
+hotkey = "Alt+Space"           # Modifiers: Alt, Ctrl, Shift, Win + key
+start_on_login = false         # Adds/removes HKCU\...\Run\FOUR
+max_results = 8                # Visible rows in the result list
+hide_on_focus_loss = true
+update_repo = "Ryuzora/FOUR"   # GitHub "username/repo" for manual /update checks
+
+[window]
+width = 680                    # Logical pixels (auto-scaled per monitor DPI)
+position = "cursor_top_third"  # "cursor_top_third" | "primary_center" | "primary_top_third"
+
+[theme]
+mode = "system"                # "system" | "dark" | "light"
+backdrop = "mica"              # "mica" | "acrylic" | "solid"
+font_ui = "Segoe UI Variable"
+font_mono = "Cascadia Mono"
+font_size = 16
+accent = "system"              # "system" or hex like "#38BDF8"
+opacity = 0.86                 # Translucent surface alpha (0.4 .. 1.0)
+
+[files]
+everything_instance = ""       # Leave empty for auto-detect (1.4 / 1.5 / 1.5a)
+max_file_results = 15
+
+[image]
+save_dir = "%USERPROFILE%\\Pictures\\FOUR"
+lens_url = "https://lens.google.com/"
+ocr_max_dimension = 2048
+
+[search_engines]
+# Each entry becomes a `/command` (plus its aliases) — e.g. `/g rust`, `/yt lofi`
+google    = { aliases = ["g"],       name = "Google",           url = "https://www.google.com/search?q=%s" }
+youtube   = { aliases = ["yt"],      name = "YouTube",          url = "https://www.youtube.com/results?search_query=%s" }
+github    = { aliases = ["gh"],      name = "GitHub",           url = "https://github.com/search?q=%s" }
+wikipedia = { aliases = ["w", "wiki"], name = "Wikipedia",      url = "https://en.wikipedia.org/w/index.php?search=%s" }
+translate = { aliases = ["tr"],      name = "Google Translate", url = "https://translate.google.com/?sl=auto&tl=id&text=%s" }
+
+[aliases]
+vsc = "Visual Studio Code"
+wt  = "Windows Terminal"
+np  = "Notepad"

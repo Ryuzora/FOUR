@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.pdb
+*.old
+*.new
+*.log
+
+# Ignore internal planning/docs Markdown files, keeping README.md tracked
+*.md
+!README.md
+docs/
