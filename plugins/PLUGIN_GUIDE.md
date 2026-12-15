@@ -189,3 +189,19 @@ Output ONLY the exact files to place inside `%APPDATA%\FOUR\plugins\<plugin-id>\
 ### My Plugin Request
 Build a FOUR plugin that does: <DESCRIBE YOUR PLUGIN HERE>
 ````
+
+---
+
+## Community Plugins
+
+Browse all community-made plugins automatically via the [**`four-plugin`**](https://github.com/topics/four-plugin) GitHub topic (and [**`four-theme`**](https://github.com/topics/four-theme) for themes)!
+
+| Plugin | Description | Tier | Author | Link |
+|---|---|---|---|---|
+| *Be the first!* | *Share your FOUR plugin via Pull Request* | — | — | — |
+
+### How to Share Your Plugin
+1. Publish your plugin folder (`plugin.toml`, script, and `README.md`) in your own GitHub repository.
+2. Add the **`four-plugin`** topic to your GitHub repo so people can discover it automatically under [`github.com/topics/four-plugin`](https://github.com/topics/four-plugin).
+3. *(Optional)* Open a 1-line Pull Request adding your plugin to the **Community Plugins** table above!
+

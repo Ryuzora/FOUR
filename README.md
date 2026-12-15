@@ -177,6 +177,8 @@ Extend FOUR with your own `/commands` — all lazy-loaded (**0% idle CPU**):
 
 See [**`plugins/PLUGIN_GUIDE.md`**](plugins/PLUGIN_GUIDE.md) for the complete guide covering zero-code `plugin.toml` commands, sandboxed Rhai scripts, and external PowerShell/Python/Node plugins.
 
+- **Browse community creations:** [**`#four-plugin`**](https://github.com/topics/four-plugin) · [**`#four-theme`**](https://github.com/topics/four-theme) · [**Community Plugins List**](plugins/PLUGIN_GUIDE.md#community-plugins)
+
 ---
 
 ## Building from Source
