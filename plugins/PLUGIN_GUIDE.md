@@ -184,7 +184,8 @@ Output ONLY the exact files to place inside `%APPDATA%\FOUR\plugins\<plugin-id>\
    - **Tier C (External script — PowerShell/Python/Node):** Either set `exec = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File main.ps1"` in `[plugin]` (reads JSON `{cmd, query, plugin_dir}` from stdin, prints JSON array of `{title, subtitle, icon, primary_hint?, secondary_hint?, help?, primary, secondary}` to stdout), OR set `action = "exec"`, `exec_program`, `exec_args` on `[[commands]]` to run only on Enter (prints JSON `{type: "copy"|"paste"|"panel"|"open_url"|"toast", value, title?, body?, toast?, hide?}`).
 3. Valid action `type` values: `"copy"`, `"paste"` (auto-pastes Ctrl+V into previous app), `"panel"` (`title` + `body`), `"open_url"`, `"launch"`, `"shell"`, `"fill"`, `"toast"`, `"exec"`.
 4. Valid `icon` tags: `CMD`, `ADMIN`, `CALC`, `WEB`, `URL`, `DIR`, `FILE`, `MEDIA`, `PLAY`, `PAUSE`, `KILL`, `HELP`, `SETTINGS`, `PALETTE`, `REFRESH`, `ZAP`, `QR`, `CAMERA`, `SCAN`, `DOWNLOAD`, `COPY`, `VOL`, `MUTE`, `MIC`, `SUN`, `MOON`, `WIFI`, `BT`, `LOCK`, `POWER`, `LOGOUT`, `TRASH`, `INFO`, `SPARK`.
-5. Keep plugins 100% on-demand (no background daemons or infinite loops) and Windows 11 compatible.
+5. Also include a short `README.md` inside the plugin folder documenting its `/command(s)`, `Enter` / `Shift+Enter` / `Ctrl+Enter` controls, any requirements, and 1-line install instructions (`%APPDATA%\FOUR\plugins\`).
+6. Keep plugins 100% on-demand (no background daemons or infinite loops) and Windows 11 compatible.
 
 ### My Plugin Request
 Build a FOUR plugin that does: <DESCRIBE YOUR PLUGIN HERE>
