@@ -36,7 +36,7 @@ Built with native Win32, Direct2D, DirectWrite, DirectComposition, and Windows 1
 - **Instant file search (`/f`):** Queries voidtools Everything over IPC (supports both v1.4 and v1.5 / `1.5a`).
 - **Windows 11 Media Control (`/m`, `/pp`, `/next`, `/prev`):** Control Spotify, YouTube, VLC, and any Windows media session with zero background subscriptions.
 - **System Controls (toggle-by-default):** Volume (`/vol`), speaker & mic mute (`/mute`, `/mic`), laptop brightness (`/bright`), Wi-Fi & Bluetooth toggles (`/wifi`, `/bt`), power plan (`/power`), `/lock`, `/sleep`, `/restart`, `/shutdown`, `/signout`, `/emptybin`, and quick Windows Settings (`/settings`).
-- **3-tier custom plugin system & `/plugins` manager (v1.2):** Create zero-code custom commands in `plugin.toml` (like `/gitpush <msg>`), instant sandboxed **Rhai** scripts (`< 1 ms`, pure Rust), or full external scripts (`PowerShell` / `Python` / `Node` / `.exe`) over JSON — all lazy-loaded with **0% idle CPU**. Browse starter plugins (Emoji Picker, Screen Color Picker, Git Quick Push, Dev Tools) and the AI-ready guide in [`plugins/`](plugins) ([`PLUGIN_GUIDE.md`](plugins/PLUGIN_GUIDE.md)).
+- **3-tier custom plugin system & `/plugins` manager (v1.2):** Create zero-code custom commands in `plugin.toml` (like `/gitpush <msg>`), instant sandboxed **Rhai** scripts (`< 1 ms`, pure Rust), or full external scripts (`PowerShell` / `Python` / `Node` / `.exe`) over JSON — all lazy-loaded with **0% idle CPU**. Browse starter plugins (Emoji Picker, Screen Color Picker, YouTube Downloader, Git Quick Push, Dev Tools) and the AI-ready guide in [`plugins/`](plugins) ([`PLUGIN_GUIDE.md`](plugins/PLUGIN_GUIDE.md)).
 - **Smart image paste (`Ctrl+V`):** Paste screenshots or image files to get a thumbnail chip and run `/qr` (URL open, Wi-Fi password copy & one-click WLAN connect), `/lens` (private clipboard + browser open), `/ocr` (offline English/Indonesian via `ocrs`), `/copy`, or `/save`.
 
 ---
@@ -167,7 +167,7 @@ To enable in-app `/update` for a fork, set `update_repo = "your-username/FOUR"` 
 
 Extend FOUR with your own `/commands` — all lazy-loaded (**0% idle CPU**):
 
-1. Browse ready-made starter plugins in [**`plugins/`**](plugins) (`emoji`, `colorpicker`, `gitpush`, `devtools`).
+1. Browse ready-made starter plugins in [**`plugins/`**](plugins) (`emoji`, `colorpicker`, `yt-download`, `gitpush`, `devtools`).
 2. Run **`/plugins folder`** inside FOUR and drop any plugin folder into `%APPDATA%\FOUR\plugins\`.
 3. Run **`/plugins`** anytime to enable/disable plugins live (`Enter` toggles, `Shift+Enter` opens folder, `Ctrl+Enter` shows help).
 

@@ -1,0 +1,139 @@
+# YouTube downloads through yt-dlp. First time: run /dlup to install it.
+[plugin]
+name = "YouTube Downloader"
+version = "1.3.1"
+description = "Download YouTube video or audio with yt-dlp"
+
+[[commands]]
+command = "dl"
+aliases = ["ytdl", "video"]
+usage = "/dl <youtube url>"
+description = "Download video as MP4 (H.264, up to 1080p)"
+icon = "DOWNLOAD"
+primary_hint = "Download MP4"
+secondary_hint = "Open download folder"
+help = """
+Downloads a YouTube video as MP4 (H.264, up to 1080p).
+Plays almost everywhere and imports into video editors.
+Aliases: /ytdl, /video
+
+Example: /dl https://youtu.be/VIDEO_ID
+
+- YouTube links only.
+- A video inside a playlist downloads only that video.
+- A playlist link downloads only its first video.
+- Progress shows in the terminal. Ctrl+C cancels.
+
+Saved to: Downloads\\FOUR (open it with /dldir)
+If a download fails, run /dlup and try again.
+"""
+action = "shell"
+shell = "powershell"
+run = """powershell -NoProfile -ExecutionPolicy Bypass -File '{plugin_dir}\\dl.ps1' video '{query}'"""
+inline = false
+secondary_action = "shell"
+secondary_shell = "powershell"
+secondary_run = """powershell -NoProfile -ExecutionPolicy Bypass -File '{plugin_dir}\\dl.ps1' folder"""
+secondary_inline = true
+
+[[commands]]
+command = "dlmax"
+aliases = []
+usage = "/dlmax <youtube url>"
+description = "Download video in the highest quality (MKV, up to 4K or more)"
+icon = "SPARK"
+primary_hint = "Download best quality"
+secondary_hint = "Open download folder"
+help = """
+Downloads a YouTube video in the highest quality available, saved as MKV.
+Files are larger, and some video editors cannot open them. Use /dl for editing.
+
+Example: /dlmax https://youtu.be/VIDEO_ID
+
+- YouTube links only.
+- A video inside a playlist downloads only that video.
+- A playlist link downloads only its first video.
+- Progress shows in the terminal. Ctrl+C cancels.
+
+Saved to: Downloads\\FOUR (open it with /dldir)
+If a download fails, run /dlup and try again.
+"""
+action = "shell"
+shell = "powershell"
+run = """powershell -NoProfile -ExecutionPolicy Bypass -File '{plugin_dir}\\dl.ps1' max '{query}'"""
+inline = false
+secondary_action = "shell"
+secondary_shell = "powershell"
+secondary_run = """powershell -NoProfile -ExecutionPolicy Bypass -File '{plugin_dir}\\dl.ps1' folder"""
+secondary_inline = true
+
+[[commands]]
+command = "mp3"
+aliases = ["dla", "audio"]
+usage = "/mp3 <youtube url>"
+description = "Download audio only as MP3"
+icon = "MEDIA"
+primary_hint = "Download MP3"
+secondary_hint = "Open download folder"
+help = """
+Downloads only the audio of a YouTube video as MP3.
+Aliases: /dla, /audio
+
+Example: /mp3 https://youtu.be/VIDEO_ID
+
+- YouTube links only.
+- A video inside a playlist downloads only that video.
+- A playlist link downloads only its first video.
+- Progress shows in the terminal. Ctrl+C cancels.
+
+Saved to: Downloads\\FOUR (open it with /dldir)
+If a download fails, run /dlup and try again.
+"""
+action = "shell"
+shell = "powershell"
+run = """powershell -NoProfile -ExecutionPolicy Bypass -File '{plugin_dir}\\dl.ps1' audio '{query}'"""
+inline = false
+secondary_action = "shell"
+secondary_shell = "powershell"
+secondary_run = """powershell -NoProfile -ExecutionPolicy Bypass -File '{plugin_dir}\\dl.ps1' folder"""
+secondary_inline = true
+
+[[commands]]
+command = "dlup"
+aliases = []
+usage = "/dlup"
+description = "Install or update yt-dlp"
+icon = "REFRESH"
+primary_hint = "Install or update yt-dlp"
+secondary_hint = "Open download folder"
+help = """
+Installs yt-dlp with winget, or updates it if it is already installed.
+FFmpeg and Deno should be installed along with it.
+
+Run this once before your first download, and again whenever downloads start failing.
+"""
+action = "shell"
+shell = "powershell"
+run = """powershell -NoProfile -ExecutionPolicy Bypass -File '{plugin_dir}\\dl.ps1' update"""
+inline = false
+secondary_action = "shell"
+secondary_shell = "powershell"
+secondary_run = """powershell -NoProfile -ExecutionPolicy Bypass -File '{plugin_dir}\\dl.ps1' folder"""
+secondary_inline = true
+
+[[commands]]
+command = "dldir"
+aliases = []
+usage = "/dldir"
+description = "Open the download folder"
+icon = "DIR"
+primary_hint = "Open folder"
+secondary_hint = "Open plugin folder"
+help = """
+Opens Downloads\\FOUR, where every download is saved.
+The folder is created if it does not exist yet.
+"""
+action = "shell"
+shell = "powershell"
+run = """powershell -NoProfile -ExecutionPolicy Bypass -File '{plugin_dir}\\dl.ps1' folder"""
+inline = true
