@@ -36,6 +36,7 @@ Built with native Win32, Direct2D, DirectWrite, DirectComposition, and Windows 1
 - **Instant file search (`/f`):** Queries voidtools Everything over IPC (supports both v1.4 and v1.5 / `1.5a`).
 - **Windows 11 Media Control (`/m`, `/pp`, `/next`, `/prev`):** Control Spotify, YouTube, VLC, and any Windows media session with zero background subscriptions.
 - **System Controls (toggle-by-default):** Volume (`/vol`), speaker & mic mute (`/mute`, `/mic`), laptop brightness (`/bright`), Wi-Fi & Bluetooth toggles (`/wifi`, `/bt`), power plan (`/power`), `/lock`, `/sleep`, `/restart`, `/shutdown`, `/signout`, `/emptybin`, and quick Windows Settings (`/settings`).
+- **3-tier custom plugin system & `/plugins` manager (v1.2):** Create zero-code custom commands in `plugin.toml` (like `/gitpush <msg>`), instant sandboxed **Rhai** scripts (`< 1 ms`, pure Rust), or full external scripts (`PowerShell` / `Python` / `Node` / `.exe`) over JSON — all lazy-loaded with **0% idle CPU**. Browse starter plugins (Emoji Picker, Screen Color Picker, Git Quick Push, Dev Tools) and the AI-ready guide in [`plugins/`](plugins) ([`PLUGIN_GUIDE.md`](plugins/PLUGIN_GUIDE.md)).
 - **Smart image paste (`Ctrl+V`):** Paste screenshots or image files to get a thumbnail chip and run `/qr` (URL open, Wi-Fi password copy & one-click WLAN connect), `/lens` (private clipboard + browser open), `/ocr` (offline English/Indonesian via `ocrs`), `/copy`, or `/save`.
 
 ---
@@ -57,6 +58,7 @@ Built with native Win32, Direct2D, DirectWrite, DirectComposition, and Windows 1
 | `Alt+Space` | Summon or hide FOUR (customizable in `config.toml`) |
 | `Enter` / `Left Click` | Run primary action (or copy output when an inline output panel is open) |
 | `Shift+Enter` / `Shift+Click` | Run secondary action (reveal folder, open in Windows Terminal, copy URL/equation, next track) |
+| `Ctrl+Enter` | Show detailed description, help, and available keys for the selected item |
 | `Ctrl+Shift+Enter` / `Ctrl+Shift+Click` | Run elevated as Administrator (UAC) |
 | `↑` `↓` / `Mouse Wheel` / `PgUp` `PgDn` | Navigate results (press `↓` on an empty bar to browse top apps) or scroll inline output |
 | `Tab` | Autocomplete `/` commands, search engines, and `/theme` presets |
@@ -88,6 +90,7 @@ Built with native Win32, Direct2D, DirectWrite, DirectComposition, and Windows 1
 | `/copy` | — | Copy attached image back to clipboard |
 | `/config [folder\|themes]` | `/cfg` | Open `%APPDATA%\FOUR\config.toml` (or `folder` / `themes` directory) |
 | `/theme [<name>\|folder]` | — | Instant theme list with color swatches, live full-window preview, & `Tab` autofill (`Enter` saves) |
+| `/plugins [folder\|reload]` | `/plugin`, `/pl` | Manage custom plugins (toggle enable/disable, open folder, hot-reload) |
 | `/autostart [on\|off]` | — | Toggle starting FOUR on Windows login (blank = toggle) |
 | `/vol [0-100\|+10\|-10]` | `/volume` | Check or adjust Windows speaker volume |
 | `/mute [on\|off]` | — | Toggle or set speaker mute (blank = toggle) |
@@ -115,7 +118,7 @@ search_bar_height = 60          # Top search bar height (logical px)
 row_height = 50                 # Result row height (logical px)
 show_logo = true                # Show FOUR clover logo in search bar
 show_results_when_empty = false # Compact bar on summon; expands as you type or press Down
-show_footer = "auto"            # "auto" (only on toast/error) | "always" | "never"
+show_footer = "always"          # "always" (key hints bar) | "auto" (only on toast/error) | "never"
 badge_style = "icons"           # "icons" (Lucide vector icons) | "text" | "none"
 animate_show = true             # Crisp ~80 ms fade-in on summon (0% idle CPU)
 
@@ -160,6 +163,22 @@ To enable in-app `/update` for a fork, set `update_repo = "your-username/FOUR"` 
 
 ---
 
+## Plugins
+
+Extend FOUR with your own `/commands` — all lazy-loaded (**0% idle CPU**):
+
+1. Browse ready-made starter plugins in [**`plugins/`**](plugins) (`emoji`, `colorpicker`, `gitpush`, `devtools`).
+2. Run **`/plugins folder`** inside FOUR and drop any plugin folder into `%APPDATA%\FOUR\plugins\`.
+3. Run **`/plugins`** anytime to enable/disable plugins live (`Enter` toggles, `Shift+Enter` opens folder, `Ctrl+Enter` shows help).
+
+> [!TIP]
+> **Want to build your own plugin without coding?**
+> Use our ready-to-paste [**AI Agent Prompt**](plugins/PLUGIN_GUIDE.md#copy-paste-ai-agent-prompt) in [**`PLUGIN_GUIDE.md`**](plugins/PLUGIN_GUIDE.md) — paste it into ChatGPT, Claude, or Gemini, describe what you want (e.g., a YouTube downloader, Git push shortcut, or custom tool), and drop the generated files into `/plugins folder`!
+
+See [**`plugins/PLUGIN_GUIDE.md`**](plugins/PLUGIN_GUIDE.md) for the complete guide covering zero-code `plugin.toml` commands, sandboxed Rhai scripts, and external PowerShell/Python/Node plugins.
+
+---
+
 ## Building from Source
 
 Requires Rust `1.94+` (tested on `1.100.1`, `edition = "2024"`) and Visual Studio C++ Build Tools (Windows 11 SDK).
@@ -181,9 +200,7 @@ Planned features for upcoming releases (all designed to keep **0 idle CPU**):
 - **Window switcher** — Fuzzy-search open windows and jump straight to any window.
 - **Clipboard history** — Searchable text & image history with privacy controls (excluded apps, max items, clear command).
 - **Inline English ↔ Indonesian translation & dictionary** — On-demand `/tr id>en <text>` / `/tr --id-en <text>` plus an optional lightweight offline EN↔ID wordlist.
-- **Emoji picker & screen color picker** — Instant emoji search/copy and a pixel eyedropper for hex colors.
 - **Full Windows IME support** — Native IMM32 composition & candidate window support for CJK and dead-key input.
-- **Plugin system** — Lazy-loaded, time-limited user plugins (Lua / Rhai / WASM) without impacting idle performance.
 - **Snippets & quick notes** — Fast text expansion and scratchpad notes.
 
 ---

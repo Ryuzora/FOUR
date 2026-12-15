@@ -19,11 +19,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
@@ -1533,7 +1533,7 @@ impl Renderer {
                         },
                         &title_layout,
                         &title_brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                     );
                 }
 
@@ -1715,18 +1715,23 @@ impl Renderer {
             );
 
             let (footer_text, is_error) = if let Some(err) = state.config_error.as_deref() {
-                (err, true)
+                (err.to_string(), true)
             } else if let Some(msg) = state.status_message.as_deref() {
-                (msg, false)
+                (msg.to_string(), false)
             } else if state.output_panel.is_some() {
-                ("↑↓ / Wheel Scroll · Enter Copy Output · Esc Close", false)
+                (
+                    "↑↓ / Wheel Scroll · Enter Copy Output · Esc Close".to_string(),
+                    false,
+                )
+            } else if let Some(item) = state.selected_result() {
+                (build_item_key_hints(item), false)
             } else {
                 (
-                    "↑↓ / Mouse Navigate · Enter Open · Shift+Enter Secondary · Tab Complete · /help",
+                    "↓ Browse Apps · / Commands · > Shell · = Math · /plugins · /help".to_string(),
                     false,
                 )
             };
-            let wide = to_wide_null(footer_text);
+            let wide = to_wide_null(&footer_text);
             let brush = if is_error {
                 self.make_brush(rgba(255, 110, 110, 1.0), fade)?
             } else {
@@ -1747,6 +1752,77 @@ impl Renderer {
             );
         }
         Ok(())
+    }
+}
+
+/// Formats a concise footer key-hints string for the currently selected `ResultItem`.
+pub fn build_item_key_hints(item: &crate::core::ResultItem) -> String {
+    let mut parts: Vec<String> = Vec::new();
+
+    if let Some(p_label) = item
+        .primary_hint
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| default_action_label(&item.primary))
+    {
+        parts.push(format!("Enter {p_label}"));
+    }
+
+    if let Some(ref sec) = item.secondary {
+        if let Some(s_label) = item
+            .secondary_hint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| default_action_label(sec))
+        {
+            parts.push(format!("Shift+Enter {s_label}"));
+        }
+    }
+
+    if item.elevated.is_some() {
+        parts.push("Ctrl+Shift+Enter Admin".to_string());
+    }
+
+    parts.push("Ctrl+Enter Help".to_string());
+    parts.join("  ·  ")
+}
+
+fn default_action_label(action: &crate::core::Action) -> Option<&'static str> {
+    use crate::core::{Action, MediaAction};
+    match action {
+        Action::NoOp => None,
+        Action::CopyText(_) => Some("Copy"),
+        Action::PasteText(_) => Some("Auto-Paste"),
+        Action::ShowPanel { .. } => Some("View"),
+        Action::ShowToast(_) => Some("Run"),
+        Action::RunPluginExec { .. } => Some("Run"),
+        Action::OpenUrl(_) => Some("Open URL"),
+        Action::LaunchTarget { elevated: true, .. } => Some("Run Admin"),
+        Action::LaunchTarget {
+            elevated: false, ..
+        } => Some("Open"),
+        Action::OpenContainingFolder(_) => Some("Open Folder"),
+        Action::RunShell {
+            inline: true, ..
+        } => Some("Run Inline"),
+        Action::RunShell {
+            elevated: true, ..
+        } => Some("Admin Terminal"),
+        Action::RunShell { .. } => Some("Terminal"),
+        Action::KillProcess { .. } => Some("Terminate"),
+        Action::MediaControl { command, .. } => Some(match command {
+            MediaAction::TogglePlayPause => "Play/Pause",
+            MediaAction::Play => "Play",
+            MediaAction::Pause => "Pause",
+            MediaAction::Next => "Next Track",
+            MediaAction::Prev => "Prev Track",
+        }),
+        Action::ConnectWifi { .. } => Some("Connect Wi-Fi"),
+        Action::Custom {
+            provider: "fill_input",
+            ..
+        } => Some("Select"),
+        Action::Custom { .. } => Some("Run"),
     }
 }
 

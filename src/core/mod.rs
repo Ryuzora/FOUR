@@ -71,6 +71,19 @@ pub enum MediaAction {
 pub enum Action {
     NoOp,
     CopyText(String),
+    PasteText(String),
+    ShowPanel {
+        title: String,
+        body: String,
+    },
+    ShowToast(String),
+    RunPluginExec {
+        plugin_id: String,
+        program: String,
+        args: Vec<String>,
+        cwd: Option<String>,
+        timeout_ms: u64,
+    },
     OpenUrl(String),
     LaunchTarget {
         target: String,
@@ -116,6 +129,12 @@ pub struct ResultItem {
     pub primary: Action,
     pub secondary: Option<Action>,
     pub elevated: Option<Action>,
+    /// Optional short footer label for `Enter` (e.g. `"Auto-Paste"`, `"Pick Pixel"`).
+    pub primary_hint: Option<String>,
+    /// Optional short footer label for `Shift+Enter` (e.g. `"Copy"`, `"Open Folder"`).
+    pub secondary_hint: Option<String>,
+    /// Optional detailed help/description shown in an Output Panel on `Ctrl+Enter`.
+    pub help_text: Option<String>,
 }
 
 /// What the launcher window should do after an action executes.

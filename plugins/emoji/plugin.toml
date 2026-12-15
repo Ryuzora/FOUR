@@ -1,0 +1,18 @@
+[plugin]
+name = "Emoji Picker"
+version = "1.0.0"
+author = "Ryuzora"
+description = "Search & auto-paste popular emojis (Enter = paste, Shift+Enter = copy)"
+entry = "main.rhai"
+
+[[commands]]
+command = "emoji"
+aliases = ["e"]
+usage = "/emoji <name>"
+description = "Search emojis by shortcode or keyword"
+primary_hint = "Auto-Paste"
+secondary_hint = "Copy Only"
+help = """Search popular emojis by shortcode or keyword (e.g. /emoji fire, /e clap, /e hug).
+• Enter: copies the emoji and auto-pastes it into the app you were just typing in
+• Shift+Enter: copies the emoji to your clipboard without pasting"""
+icon = "SPARK"

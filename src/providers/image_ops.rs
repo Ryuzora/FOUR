@@ -204,6 +204,9 @@ fn build_qr_result(content: &str, auto_copy: bool) -> ImageOpResult {
                 primary: Action::OpenUrl(trimmed.to_string()),
                 secondary: Some(Action::CopyText(trimmed.to_string())),
                 elevated: None,
+            primary_hint: None,
+            secondary_hint: None,
+            help_text: None,
             },
             ResultItem {
                 id: "qr:url:copy".to_string(),
@@ -216,6 +219,9 @@ fn build_qr_result(content: &str, auto_copy: bool) -> ImageOpResult {
                 primary: Action::CopyText(trimmed.to_string()),
                 secondary: None,
                 elevated: None,
+            primary_hint: None,
+            secondary_hint: None,
+            help_text: None,
             },
         ];
         return ImageOpResult::QrResults {
@@ -268,6 +274,9 @@ fn build_wifi_qr_items(wifi: WifiCredentials) -> ImageOpResult {
                 auth_type: wifi.auth_type.clone(),
             }),
             elevated: None,
+            primary_hint: None,
+            secondary_hint: None,
+            help_text: None,
         },
         ResultItem {
             id: "qr:wifi:connect".to_string(),
@@ -284,6 +293,9 @@ fn build_wifi_qr_items(wifi: WifiCredentials) -> ImageOpResult {
             },
             secondary: None,
             elevated: None,
+            primary_hint: None,
+            secondary_hint: None,
+            help_text: None,
         },
     ];
 

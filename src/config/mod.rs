@@ -36,6 +36,11 @@ pub fn themes_dir() -> PathBuf {
     config_dir().join("themes")
 }
 
+/// Returns `%APPDATA%\FOUR\plugins` (where users drop custom plugin folders).
+pub fn plugins_dir() -> PathBuf {
+    config_dir().join("plugins")
+}
+
 /// Scans `dir` (`%APPDATA%\FOUR\themes\`) for `*.toml` custom theme files.
 /// Keyed by lowercase filename stem (e.g. `catppuccin.toml` -> `"catppuccin"`).
 pub fn load_custom_themes(dir: &Path) -> HashMap<String, schema::CustomThemeFile> {
@@ -106,6 +111,7 @@ pub fn load_or_create() -> (FourConfig, Option<String>) {
     }
 
     let _ = fs::create_dir_all(themes_dir());
+    let _ = fs::create_dir_all(plugins_dir());
 
     match load_from_path(&path) {
         Ok(cfg) => (cfg, None),
@@ -203,22 +209,88 @@ fn update_theme_mode_in_toml(toml_text: &str, new_mode: &str) -> String {
     joined
 }
 
-/// Starts a kernel `ReadDirectoryChangesW` watcher on `%APPDATA%\FOUR\` (including `themes\`)
-/// that posts `WM_APP_CONFIG_CHANGED` whenever `config.toml` or any `themes\*.toml` changes. Zero idle CPU.
+/// Persists `disabled = [...]` inside `[plugins]` in `config.toml`, preserving comments.
+pub fn persist_disabled_plugins(disabled: &[String]) -> Result<(), String> {
+    let path = config_file_path();
+    if !path.exists() {
+        let _ = load_or_create();
+    }
+    let existing = fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_CONFIG_TOML.to_string());
+    let updated = update_disabled_plugins_in_toml(&existing, disabled);
+    fs::write(&path, updated).map_err(|e| format!("Failed saving plugins state: {e}"))
+}
+
+fn update_disabled_plugins_in_toml(toml_text: &str, disabled: &[String]) -> String {
+    let formatted_list: Vec<String> = disabled
+        .iter()
+        .map(|s| format!("\"{}\"", s.replace('"', "\\\"")))
+        .collect();
+    let replacement_line = format!("disabled = [{}]", formatted_list.join(", "));
+
+    let mut in_plugins_section = false;
+    let mut replaced = false;
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for line in toml_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_plugins_section && !replaced {
+                out_lines.push(replacement_line.clone());
+                replaced = true;
+            }
+            in_plugins_section = trimmed.eq_ignore_ascii_case("[plugins]");
+            out_lines.push(line.to_string());
+            continue;
+        }
+
+        if in_plugins_section && !replaced && !trimmed.starts_with('#') {
+            if let Some((key, _)) = line.split_once('=') {
+                if key.trim() == "disabled" {
+                    out_lines.push(replacement_line.clone());
+                    replaced = true;
+                    continue;
+                }
+            }
+        }
+
+        out_lines.push(line.to_string());
+    }
+
+    if in_plugins_section && !replaced {
+        out_lines.push(replacement_line);
+    } else if !replaced {
+        out_lines.push(String::new());
+        out_lines.push("[plugins]".to_string());
+        out_lines.push(replacement_line);
+    }
+
+    let mut joined = out_lines.join("\n");
+    joined.push('\n');
+    joined
+}
+
+/// Starts a kernel `ReadDirectoryChangesW` watcher on `%APPDATA%\FOUR\` (including `themes\` and `plugins\`)
+/// that posts `WM_APP_CONFIG_CHANGED` whenever `config.toml`, themes, or plugin files change. Zero idle CPU.
 pub fn start_config_watcher(hwnd_raw: isize) -> Option<RecommendedWatcher> {
     let dir = config_dir();
     let _ = fs::create_dir_all(&dir);
     let _ = fs::create_dir_all(themes_dir());
+    let _ = fs::create_dir_all(plugins_dir());
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(event) = res {
-            let touches_toml = event.paths.iter().any(|p| {
+            let touches_watched = event.paths.iter().any(|p| {
                 p.extension()
                     .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("toml"))
+                    .map(|e| {
+                        e.eq_ignore_ascii_case("toml")
+                            || e.eq_ignore_ascii_case("rhai")
+                            || e.eq_ignore_ascii_case("ps1")
+                            || e.eq_ignore_ascii_case("py")
+                    })
                     .unwrap_or(false)
             });
-            if touches_toml
+            if touches_watched
                 && (event.kind.is_modify() || event.kind.is_create() || event.kind.is_remove())
             {
                 // SAFETY: Posting custom WM_APP message to our main window is thread-safe.

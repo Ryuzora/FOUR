@@ -5,7 +5,8 @@
 *.new
 *.log
 
-# Ignore internal planning/docs Markdown files, keeping README.md tracked
+# Ignore internal planning/docs Markdown files, keeping public docs tracked
 *.md
 !README.md
+!plugins/PLUGIN_GUIDE.md
 docs/

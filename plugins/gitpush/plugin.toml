@@ -1,0 +1,40 @@
+# FOUR Declarative Custom Commands Example (Zero Code Required!)
+# Edit `cwd` below to point to your own Git repository folder.
+
+[plugin]
+name = "Git Quick Tools"
+version = "1.0.0"
+author = "Ryuzora"
+description = "Personal /gitpush and /gitstatus commands (zero-code plugin.toml example)"
+
+[[commands]]
+command = "gitpush"
+aliases = ["gp"]
+usage = "/gitpush <commit message>"
+description = "Stage all, commit with your message, and push to origin"
+primary_hint = "Commit & Push"
+secondary_hint = "Edit plugin.toml"
+help = """Runs `git add . ; git commit -m "<your message>" ; git push` in Windows Terminal.
+Edit `cwd` inside this plugin's plugin.toml (Shift+Enter) to point to your own Git repository."""
+icon = "ZAP"
+action = "shell"
+shell = "powershell"
+# Change this path to your own project folder:
+cwd = "C:\\merged_partition_content\\Lunatic\\FOUR"
+run = "git add . ; git commit -m \"{query}\" ; git push"
+inline = false
+
+[[commands]]
+command = "gitstatus"
+aliases = ["gs"]
+usage = "/gitstatus"
+description = "Show short git status right inside FOUR's inline Output Panel"
+primary_hint = "Show Status"
+secondary_hint = "Edit plugin.toml"
+help = "Runs `git status --short --branch` hidden and prints the output inside FOUR's scrollable Output Panel."
+icon = "CMD"
+action = "shell"
+shell = "powershell"
+cwd = "C:\\merged_partition_content\\Lunatic\\FOUR"
+run = "git status --short --branch"
+inline = true

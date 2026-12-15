@@ -13,6 +13,10 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    VK_CONTROL,
+};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::core::PCWSTR;
 
@@ -84,6 +88,42 @@ pub fn set_text(hwnd: HWND, text: &str) -> bool {
         let _ = CloseClipboard();
         ok
     }
+}
+
+/// Spawns a one-shot background thread that waits briefly for Windows focus to return to the
+/// previously active window after FOUR hides, then synthesizes `Ctrl+V` via `SendInput`.
+pub fn paste_ctrl_v_delayed() {
+    let _ = std::thread::Builder::new()
+        .name("four-autopaste".to_string())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(55));
+            let key = |vk: VIRTUAL_KEY, key_up: bool| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: if key_up {
+                            KEYEVENTF_KEYUP
+                        } else {
+                            Default::default()
+                        },
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            let inputs = [
+                key(VK_CONTROL, false),
+                key(VIRTUAL_KEY(0x56), false), // 'V'
+                key(VIRTUAL_KEY(0x56), true),
+                key(VK_CONTROL, true),
+            ];
+            // SAFETY: Standard Win32 SendInput for 4 keyboard events.
+            unsafe {
+                let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            }
+        });
 }
 
 /// Reads an image from the clipboard: tries `"PNG"`, then `CF_DIB` (screenshots),

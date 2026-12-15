@@ -10,6 +10,7 @@ use crate::core::router::{
 };
 use crate::core::{Action, IconRef, MediaAction, ResultItem};
 use crate::input::TextInput;
+use crate::plugins::PluginRegistry;
 use crate::providers::files::FileSearchState;
 use crate::providers::image_ops::AttachedImage;
 use crate::providers::{calc, commands};
@@ -72,6 +73,9 @@ pub struct AppState {
     pub config_error: Option<String>,
     pub config: FourConfig,
     pub attached_image: Option<AttachedImage>,
+    pub plugins: PluginRegistry,
+    plugin_async_results: Option<Vec<ResultItem>>,
+    pending_external_plugin: Option<(String, String, String)>,
     apps: Vec<AppEntry>,
     ranker: AppRanker,
     signals: RankSignals,
@@ -114,6 +118,9 @@ impl Default for AppState {
             config_error: None,
             config: FourConfig::default(),
             attached_image: None,
+            plugins: PluginRegistry::default(),
+            plugin_async_results: None,
+            pending_external_plugin: None,
             apps: Vec::new(),
             ranker: AppRanker::default(),
             signals,
@@ -130,8 +137,21 @@ impl AppState {
     pub fn apply_config(&mut self, cfg: FourConfig) {
         self.signals.aliases = cfg.aliases.clone();
         self.engines = cfg.to_search_engines();
+        self.plugins
+            .reload(&crate::config::plugins_dir(), &cfg.plugins.disabled);
         self.config = cfg;
         self.config_error = None;
+        if self.visible {
+            self.refresh_results();
+        }
+    }
+
+    pub fn take_pending_external_plugin(&mut self) -> Option<(String, String, String)> {
+        self.pending_external_plugin.take()
+    }
+
+    pub fn set_plugin_async_results(&mut self, items: Vec<ResultItem>) {
+        self.plugin_async_results = Some(items);
         if self.visible {
             self.refresh_results();
         }
@@ -250,6 +270,8 @@ impl AppState {
         self.processes.clear();
         self.file_state = FileSearchState::Idle;
         self.media_sessions = None;
+        self.plugin_async_results = None;
+        self.pending_external_plugin = None;
     }
 
     /// Clears transient query/image state after a completed launch action.
@@ -272,6 +294,8 @@ impl AppState {
         self.browsing_empty = false;
         self.status_message = None;
         self.output_panel = None;
+        self.plugin_async_results = None;
+        self.pending_external_plugin = None;
         let route = route_input(self.input.text(), &self.engines);
         if !matches!(route, Route::Kill { .. }) {
             self.processes.clear();
@@ -331,6 +355,17 @@ impl AppState {
             self.input.insert_str(&completed);
             self.on_input_changed();
             return true;
+        }
+        if let Some(body) = self.input.text().trim_start().strip_prefix('/') {
+            if !body.contains(' ') {
+                let q = body.to_ascii_lowercase();
+                if let Some(completed) = self.plugins.autocomplete_command(&q) {
+                    self.input.clear();
+                    self.input.insert_str(&completed);
+                    self.on_input_changed();
+                    return true;
+                }
+            }
         }
         false
     }
@@ -500,8 +535,15 @@ impl AppState {
             Route::Command { raw } => {
                 if let Some(filter) = parse_theme_picker_query(&raw) {
                     self.build_theme_picker_results(filter)
+                } else if let Some(filter) = parse_plugins_manager_query(&raw) {
+                    self.build_plugins_manager_results(filter)
+                } else if let Some(plugin_items) = self.try_build_plugin_command_results(&raw) {
+                    plugin_items
                 } else {
                     let mut cmds = commands::query_commands(&raw, &self.engines);
+                    let q_lower = crate::core::command_args::CommandArgs::parse(&raw).name;
+                    cmds.extend(self.plugins.enabled_command_items(&q_lower));
+                    cmds.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
                     cmds.truncate(MAX_STORED_RESULTS);
                     cmds
                 }
@@ -589,6 +631,11 @@ impl AppState {
                     payload: "/theme folder".to_string(),
                 }),
                 elevated: None,
+                primary_hint: Some("Apply & Save".to_string()),
+                secondary_hint: Some("Themes Folder".to_string()),
+                help_text: Some(format!(
+                    "Theme: {id}\n{desc}\n\n• Enter: Apply & save to config.toml\n• Shift+Enter: Open %APPDATA%\\FOUR\\themes\\\n• Esc: Revert live preview"
+                )),
             });
         }
 
@@ -638,6 +685,12 @@ impl AppState {
                     payload: "/theme folder".to_string(),
                 }),
                 elevated: None,
+                primary_hint: Some("Apply & Save".to_string()),
+                secondary_hint: Some("Themes Folder".to_string()),
+                help_text: Some(format!(
+                    "Custom Theme: {} ({mode_tag})\nFile: %APPDATA%\\FOUR\\themes\\{key}.toml\n\n• Enter: Apply & save to config.toml\n• Shift+Enter: Open themes folder\n• Esc: Revert live preview",
+                    ct.name
+                )),
             });
         }
 
@@ -658,11 +711,212 @@ impl AppState {
                 },
                 secondary: None,
                 elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             });
         }
 
         items.truncate(MAX_STORED_RESULTS);
         items
+    }
+
+    fn build_plugins_manager_results(&self, filter: &str) -> Vec<ResultItem> {
+        let q = filter.trim().to_ascii_lowercase();
+        let mut items = Vec::new();
+
+        for plugin in &self.plugins.plugins {
+            let cmds_list: Vec<String> = plugin
+                .manifest
+                .commands
+                .iter()
+                .map(|c| format!("/{}", c.normalized_command()))
+                .collect();
+            let cmds_str = if cmds_list.is_empty() {
+                "no commands".to_string()
+            } else {
+                cmds_list.join(", ")
+            };
+
+            if !q.is_empty()
+                && !plugin.id.contains(&q)
+                && !plugin.manifest.plugin.name.to_ascii_lowercase().contains(&q)
+                && !cmds_str.to_ascii_lowercase().contains(&q)
+            {
+                continue;
+            }
+
+            let status = if let Some(ref err) = plugin.load_error {
+                format!("Error: {err}")
+            } else if plugin.enabled {
+                "Enabled".to_string()
+            } else {
+                "Disabled".to_string()
+            };
+            let ver = if plugin.manifest.plugin.version.is_empty() {
+                String::new()
+            } else {
+                format!(" v{}", plugin.manifest.plugin.version)
+            };
+            let title = format!("{}{ver}  [{status}]", plugin.manifest.plugin.name);
+            let match_indices = substring_utf16_indices(&title, &q);
+            items.push(ResultItem {
+                id: format!("plugin_mgr:{}", plugin.id),
+                provider_id: "plugins",
+                title,
+                subtitle: format!(
+                    "{} · {} · {} · Enter toggle · Shift+Enter open folder",
+                    plugin.kind.label(),
+                    cmds_str,
+                    plugin.manifest.plugin.description
+                ),
+                icon: IconRef::Builtin(if plugin.enabled { "ZAP" } else { "INFO" }),
+                score: if plugin.enabled { 5000 } else { 4500 },
+                match_indices,
+                primary: Action::Custom {
+                    provider: "commands",
+                    payload: format!("/plugins toggle {}", plugin.id),
+                },
+                secondary: Some(Action::LaunchTarget {
+                    target: plugin.dir.to_string_lossy().to_string(),
+                    elevated: false,
+                }),
+                elevated: None,
+                primary_hint: Some(if plugin.enabled {
+                    "Disable".to_string()
+                } else {
+                    "Enable".to_string()
+                }),
+                secondary_hint: Some("Open Folder".to_string()),
+                help_text: Some(format!(
+                    "Plugin: {}{ver}\nType: {}\nStatus: {status}\nCommands: {cmds_str}\n\n{}\n\nFolder: {}",
+                    plugin.manifest.plugin.name,
+                    plugin.kind.label(),
+                    plugin.manifest.plugin.description,
+                    plugin.dir.display()
+                )),
+            });
+        }
+
+        if items.is_empty() && q.is_empty() {
+            items.push(ResultItem {
+                id: "plugin_mgr:empty".to_string(),
+                provider_id: "plugins",
+                title: "No plugins installed yet".to_string(),
+                subtitle: "Drop plugin folders into %APPDATA%\\FOUR\\plugins\\ (see plugins/ on GitHub)".to_string(),
+                icon: IconRef::Builtin("INFO"),
+                score: 4200,
+                match_indices: Vec::new(),
+                primary: Action::Custom {
+                    provider: "commands",
+                    payload: "/plugins folder".to_string(),
+                },
+                secondary: None,
+                elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
+            });
+        }
+
+        if q.is_empty() || "folder".contains(&q) {
+            items.push(ResultItem {
+                id: "plugin_mgr:folder".to_string(),
+                provider_id: "plugins",
+                title: "Open Plugins Folder".to_string(),
+                subtitle: "Opens %APPDATA%\\FOUR\\plugins\\ — drop any plugin folder here to load live".to_string(),
+                icon: IconRef::Builtin("DIR"),
+                score: 3900,
+                match_indices: Vec::new(),
+                primary: Action::Custom {
+                    provider: "commands",
+                    payload: "/plugins folder".to_string(),
+                },
+                secondary: None,
+                elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
+            });
+        }
+
+        if q.is_empty() || "reload".contains(&q) {
+            items.push(ResultItem {
+                id: "plugin_mgr:reload".to_string(),
+                provider_id: "plugins",
+                title: "Reload All Plugins".to_string(),
+                subtitle: "Re-scan %APPDATA%\\FOUR\\plugins\\ and recompile Rhai scripts".to_string(),
+                icon: IconRef::Builtin("REFRESH"),
+                score: 3800,
+                match_indices: Vec::new(),
+                primary: Action::Custom {
+                    provider: "commands",
+                    payload: "/plugins reload".to_string(),
+                },
+                secondary: None,
+                elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
+            });
+        }
+
+        items.truncate(MAX_STORED_RESULTS);
+        items
+    }
+
+    fn try_build_plugin_command_results(&mut self, raw: &str) -> Option<Vec<ResultItem>> {
+        let body = raw.trim_start().strip_prefix('/')?;
+        let (cmd_raw, query) = if let Some(idx) = body.find(char::is_whitespace) {
+            (&body[..idx], body[idx + 1..].trim())
+        } else {
+            (body.trim(), "")
+        };
+        if cmd_raw.is_empty() {
+            return None;
+        }
+        let cmd_lower = cmd_raw.to_ascii_lowercase();
+        let (plugin_id, plugin_name, icon_tag) = {
+            let (plugin, spec) = self.plugins.find_command(&cmd_lower)?;
+            (
+                plugin.id.clone(),
+                plugin.manifest.plugin.name.clone(),
+                crate::plugins::resolve_icon_tag(&spec.icon),
+            )
+        };
+
+        let timeout = self.config.plugins.default_timeout_ms;
+        if let Some(mut items) = self
+            .plugins
+            .evaluate_sync(&plugin_id, &cmd_lower, query, timeout)
+        {
+            items.truncate(MAX_STORED_RESULTS);
+            return Some(items);
+        }
+
+        // Tier C External query plugin: return async results if already arrived, else queue worker.
+        if let Some(ref ready) = self.plugin_async_results {
+            let mut items = ready.clone();
+            items.truncate(MAX_STORED_RESULTS);
+            return Some(items);
+        }
+
+        self.pending_external_plugin = Some((plugin_id, cmd_lower, query.to_string()));
+        Some(vec![ResultItem {
+            id: "plugin:loading".to_string(),
+            provider_id: "plugins",
+            title: format!("Running {plugin_name}..."),
+            subtitle: "Executing plugin on background worker thread".to_string(),
+            icon: IconRef::Builtin(icon_tag),
+            score: 1000,
+            match_indices: Vec::new(),
+            primary: Action::NoOp,
+            secondary: None,
+            elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
+        }])
     }
 
     fn build_shell_results(
@@ -695,6 +949,9 @@ impl AppState {
                 primary: Action::NoOp,
                 secondary: None,
                 elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             }];
         }
 
@@ -733,6 +990,9 @@ impl AppState {
                 elevated: true,
                 inline: false,
             }),
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
         }];
 
         if !elevated {
@@ -757,6 +1017,9 @@ impl AppState {
                     elevated: true,
                     inline: false,
                 }),
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             });
         }
 
@@ -776,6 +1039,9 @@ impl AppState {
                 primary: Action::CopyText(answer.clone()),
                 secondary: Some(Action::CopyText(format!("{expr} = {answer}"))),
                 elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             }],
             Err(hint) => vec![ResultItem {
                 id: "calc:hint".to_string(),
@@ -792,6 +1058,9 @@ impl AppState {
                 primary: Action::NoOp,
                 secondary: None,
                 elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             }],
         }
     }
@@ -809,6 +1078,9 @@ impl AppState {
                 primary: Action::NoOp,
                 secondary: None,
                 elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             }];
         }
 
@@ -824,6 +1096,9 @@ impl AppState {
             primary: Action::OpenUrl(url.clone()),
             secondary: Some(Action::CopyText(url)),
             elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
         }]
     }
 
@@ -842,6 +1117,9 @@ impl AppState {
                 primary: Action::NoOp,
                 secondary: None,
                 elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             }];
         }
 
@@ -857,6 +1135,9 @@ impl AppState {
                 primary: Action::NoOp,
                 secondary: None,
                 elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             }],
             FileSearchState::NotRunning => vec![
                 ResultItem {
@@ -870,6 +1151,9 @@ impl AppState {
                     primary: Action::OpenUrl("https://www.voidtools.com/downloads/".to_string()),
                     secondary: Some(Action::CopyText("https://www.voidtools.com/downloads/".to_string())),
                     elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
                 },
                 ResultItem {
                     id: "files:everything_winget".to_string(),
@@ -887,6 +1171,9 @@ impl AppState {
                     },
                     secondary: None,
                     elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
                 },
             ],
             FileSearchState::Results(hits) => {
@@ -902,6 +1189,9 @@ impl AppState {
                         primary: Action::NoOp,
                         secondary: None,
                         elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
                     }];
                 }
 
@@ -926,6 +1216,9 @@ impl AppState {
                                 target: hit.full_path.clone(),
                                 elevated: true,
                             }),
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
                         }
                     })
                     .collect()
@@ -946,6 +1239,9 @@ impl AppState {
                 primary: Action::NoOp,
                 secondary: None,
                 elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             }];
         };
 
@@ -996,6 +1292,9 @@ impl AppState {
                     session_index: Some(s.index),
                     command: MediaAction::Prev,
                 }),
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             });
         }
 
@@ -1014,6 +1313,9 @@ impl AppState {
                 },
                 secondary: None,
                 elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             });
         } else {
             items.push(ResultItem {
@@ -1030,6 +1332,9 @@ impl AppState {
                 },
                 secondary: None,
                 elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             });
             items.push(ResultItem {
                 id: "media:prev".to_string(),
@@ -1045,6 +1350,9 @@ impl AppState {
                 },
                 secondary: None,
                 elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             });
         }
 
@@ -1053,7 +1361,7 @@ impl AppState {
     }
 
     fn build_kill_results(&self, query: &str) -> Vec<ResultItem> {
-        let q = query.to_ascii_lowercase();
+        let q = query.trim().to_ascii_lowercase();
         let mut items: Vec<ResultItem> = self
             .processes
             .iter()
@@ -1076,6 +1384,9 @@ impl AppState {
                     },
                     secondary: None,
                     elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
                 }
             })
             .collect();
@@ -1092,6 +1403,9 @@ impl AppState {
                 primary: Action::NoOp,
                 secondary: None,
                 elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             });
         }
         items
@@ -1110,6 +1424,9 @@ impl AppState {
                 primary: Action::NoOp,
                 secondary: None,
                 elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             }];
         }
 
@@ -1176,6 +1493,9 @@ impl AppState {
                         target: target_for_admin,
                         elevated: true,
                     }),
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
                 }
             })
             .collect()
@@ -1196,6 +1516,9 @@ impl AppState {
                 primary: Action::CopyText(answer.clone()),
                 secondary: Some(Action::CopyText(format!("{query} = {answer}"))),
                 elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             });
         }
 
@@ -1211,6 +1534,9 @@ impl AppState {
                 primary: Action::OpenUrl(url.clone()),
                 secondary: Some(Action::CopyText(url)),
                 elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             });
         }
 
@@ -1229,6 +1555,9 @@ impl AppState {
                 },
                 secondary: None,
                 elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
             });
         }
 
@@ -1249,6 +1578,9 @@ impl AppState {
                     primary: Action::OpenUrl(url.clone()),
                     secondary: Some(Action::CopyText(url)),
                     elevated: None,
+                primary_hint: None,
+                secondary_hint: None,
+                help_text: None,
                 });
             }
         }
@@ -1279,6 +1611,24 @@ pub fn extract_theme_slug(item_id: &str) -> Option<&str> {
     item_id
         .strip_prefix("theme:builtin:")
         .or_else(|| item_id.strip_prefix("theme:custom:"))
+}
+
+/// Returns `Some(filter)` when the user types `/plugins`, `/plugin`, or `/pl` (with optional filter).
+pub fn parse_plugins_manager_query(raw: &str) -> Option<&str> {
+    let after_slash = raw.trim_start().strip_prefix('/')?;
+    for prefix in ["plugins", "plugin", "pl"] {
+        if after_slash.eq_ignore_ascii_case(prefix) {
+            return Some("");
+        }
+        let plen = prefix.len();
+        if after_slash.len() > plen
+            && after_slash[..plen].eq_ignore_ascii_case(prefix)
+            && after_slash[plen..].starts_with(' ')
+        {
+            return Some(after_slash[plen + 1..].trim());
+        }
+    }
+    None
 }
 
 #[cfg(test)]

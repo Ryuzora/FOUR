@@ -21,7 +21,7 @@ padding_x = 16                 # Horizontal inner padding
 icon_size = 28                 # App / Lucide icon size
 show_logo = true               # Show the FOUR clover logo in the search bar
 show_results_when_empty = false # Compact search bar when summoned; expands as you type (or press Down)
-show_footer = "auto"           # "auto" (only on toast/error) | "always" | "never"
+show_footer = "always"         # "always" (key hints bar) | "auto" (only on toast/error) | "never"
 badge_style = "icons"          # "icons" (Lucide vector icons) | "text" | "none"
 animate_show = true            # Crisp ~80 ms fade-in when summoned (0 idle CPU)
 
@@ -56,6 +56,11 @@ max_file_results = 25
 save_dir = "%USERPROFILE%\\Pictures\\FOUR"
 lens_url = "https://lens.google.com/"
 ocr_max_dimension = 2048
+
+[plugins]
+# Drop plugin folders into %APPDATA%\FOUR\plugins\ (run `/plugins folder` in FOUR).
+disabled = []
+default_timeout_ms = 3000
 
 [search_engines]
 # Each entry becomes a `/command` (plus its aliases) — e.g. `/g rust`, `/yt lofi`

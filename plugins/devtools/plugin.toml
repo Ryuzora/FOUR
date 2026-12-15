@@ -1,0 +1,48 @@
+[plugin]
+name = "Dev Tools"
+version = "1.0.0"
+author = "Ryuzora"
+description = "Instant offline /uuid, /b64, /unb64, /slug, /count, and /ts utilities"
+entry = "main.rhai"
+
+[[commands]]
+command = "uuid"
+aliases = []
+usage = "/uuid"
+description = "Generate random UUID v4 strings"
+icon = "ZAP"
+
+[[commands]]
+command = "b64"
+aliases = []
+usage = "/b64 <text>"
+description = "Encode text to Base64"
+icon = "COPY"
+
+[[commands]]
+command = "unb64"
+aliases = []
+usage = "/unb64 <base64>"
+description = "Decode Base64 back to UTF-8 text"
+icon = "COPY"
+
+[[commands]]
+command = "slug"
+aliases = []
+usage = "/slug <title>"
+description = "Convert text into a clean URL-friendly slug"
+icon = "URL"
+
+[[commands]]
+command = "count"
+aliases = ["wc"]
+usage = "/count <text>"
+description = "Count characters and words in text"
+icon = "CALC"
+
+[[commands]]
+command = "ts"
+aliases = ["unix"]
+usage = "/ts"
+description = "Current Unix timestamp in seconds & milliseconds"
+icon = "INFO"

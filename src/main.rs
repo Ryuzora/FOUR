@@ -11,6 +11,7 @@ mod core;
 mod indexing;
 mod input;
 mod logger;
+mod plugins;
 mod providers;
 mod updater;
 mod win32;

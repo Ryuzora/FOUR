@@ -96,6 +96,18 @@ pub const COMMANDS: &[CommandSpec] = &[
         completions: BUILTIN_THEMES,
     },
     CommandSpec {
+        name: "plugins",
+        aliases: &["plugin", "pl"],
+        usage: "/plugins [folder|reload]",
+        description: "Manage custom FOUR plugins (toggle enable/disable, open folder, reload)",
+        help_detail: "Usage: /plugins [folder|reload]\n\
+                      • /plugins        — list all plugins in %APPDATA%\\FOUR\\plugins\\ (Enter = toggle, Shift+Enter = open folder)\n\
+                      • /plugins folder — open %APPDATA%\\FOUR\\plugins\\ in Explorer\n\
+                      • /plugins reload — re-scan all plugins immediately",
+        requires_image: false,
+        completions: &["folder", "reload"],
+    },
+    CommandSpec {
         name: "autostart",
         aliases: &[],
         usage: "/autostart [on|off]  (blank = toggle)",
@@ -400,6 +412,9 @@ pub fn query_commands(raw: &str, engines: &[SearchEngine]) -> Vec<ResultItem> {
                 payload: format!("/help {}", spec.name),
             }),
             elevated: None,
+            primary_hint: Some("Run".to_string()),
+            secondary_hint: Some("Help".to_string()),
+            help_text: Some(spec.help_detail.to_string()),
         });
     }
 
@@ -437,6 +452,12 @@ pub fn query_commands(raw: &str, engines: &[SearchEngine]) -> Vec<ResultItem> {
             },
             secondary: None,
             elevated: None,
+            primary_hint: Some(format!("Search {}", eng.name)),
+            secondary_hint: None,
+            help_text: Some(format!(
+                "Web Search Engine: {}\nUsage: {alias_hint}\nURL Template: {}\n\nTip: Customize or add engines under `[search_engines]` in `/config`.",
+                eng.name, eng.url_template
+            )),
         });
     }
 
@@ -635,6 +656,7 @@ fn command_icon_tag(name: &str) -> &'static str {
         "config" | "settings" => "SETTINGS",
         "reload" => "REFRESH",
         "theme" => "PALETTE",
+        "plugins" => "SPARK",
         "autostart" | "power" => "ZAP",
         "pp" => "PLAY",
         "next" => "NEXT",

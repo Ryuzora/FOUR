@@ -45,6 +45,7 @@ use crate::core::{Action, MediaAction};
 use crate::indexing;
 use crate::indexing::watcher::SharedAppIndex;
 use crate::logger;
+use crate::plugins::{self, PluginActionOutcome, SharedPluginAction, SharedPluginResults};
 use crate::providers::commands;
 use crate::providers::files::{FileSearchWorker, SharedFileResults};
 use crate::providers::image_ops::{
@@ -59,9 +60,9 @@ use super::system_ctrl::{self, LevelChange, SharedSysStatus, ToggleTarget};
 use super::wifi::{self, WifiCredentials};
 use super::{
     WM_APP_CONFIG_CHANGED, WM_APP_FILES_READY, WM_APP_IMAGE_OP_READY, WM_APP_INDEX_UPDATED,
-    WM_APP_MEDIA_READY, WM_APP_OUTPUT_READY, WM_APP_SHOW, WM_APP_SYS_STATUS, WM_APP_TRAY,
-    WM_APP_UPDATE_READY, autostart, clipboard, eco_qos, hotkey, process_exec, single_instance,
-    to_wide_null, tray,
+    WM_APP_MEDIA_READY, WM_APP_OUTPUT_READY, WM_APP_PLUGIN_ACTION_READY, WM_APP_PLUGIN_READY,
+    WM_APP_SHOW, WM_APP_SYS_STATUS, WM_APP_TRAY, WM_APP_UPDATE_READY, autostart, clipboard,
+    eco_qos, hotkey, process_exec, single_instance, to_wide_null, tray,
 };
 
 pub const WINDOW_CLASS_NAME: &str = "FOUR_Launcher_Window";
@@ -80,6 +81,8 @@ struct UiRuntime {
     shared_image_op: SharedImageOpResult,
     shared_update: SharedUpdateOutcome,
     shared_sys: SharedSysStatus,
+    shared_plugin_results: SharedPluginResults,
+    shared_plugin_action: SharedPluginAction,
     file_worker: FileSearchWorker,
     current_dpi: f32,
     anchor_x: i32,
@@ -131,6 +134,8 @@ pub fn run(initial_config: FourConfig, initial_error: Option<String>) -> Result<
     let shared_image_op: SharedImageOpResult = Arc::new(Mutex::new(None));
     let shared_update: SharedUpdateOutcome = Arc::new(Mutex::new(None));
     let shared_sys: SharedSysStatus = Arc::new(Mutex::new(None));
+    let shared_plugin_results: SharedPluginResults = Arc::new(Mutex::new(None));
+    let shared_plugin_action: SharedPluginAction = Arc::new(Mutex::new(None));
     let file_worker = FileSearchWorker::spawn(hwnd.0 as isize, Arc::clone(&shared_files));
     let init_w = state.config.window.width.round() as u32;
     let init_h = renderer::desired_logical_height(&state).round() as u32;
@@ -148,6 +153,8 @@ pub fn run(initial_config: FourConfig, initial_error: Option<String>) -> Result<
             shared_image_op: Arc::clone(&shared_image_op),
             shared_update: Arc::clone(&shared_update),
             shared_sys: Arc::clone(&shared_sys),
+            shared_plugin_results: Arc::clone(&shared_plugin_results),
+            shared_plugin_action: Arc::clone(&shared_plugin_action),
             file_worker,
             current_dpi: 96.0,
             anchor_x: 300,
@@ -590,6 +597,32 @@ fn handle_keydown(hwnd: HWND, vk: u16) {
             return;
         }
 
+        // Ctrl+Enter (without Shift): always show Description / Help for the selected item!
+        if ctrl && !shift {
+            UI.with(|slot| {
+                if let Ok(mut b) = slot.try_borrow_mut() {
+                    if let Some(rt) = b.as_mut() {
+                        if let Some(item) = rt.state.selected_result().cloned() {
+                            let keys = renderer::build_item_key_hints(&item);
+                            let body = match item.help_text.as_deref() {
+                                Some(h) if !h.trim().is_empty() => {
+                                    format!("{}\n\nKeys: {keys}", h.trim())
+                                }
+                                _ => format!("{}\n\nKeys: {keys}", item.subtitle),
+                            };
+                            rt.state.output_panel = Some(OutputPanel::new(
+                                format!("Help — {}", item.title),
+                                body,
+                            ));
+                            resize_and_redraw(hwnd, rt);
+                            reset_caret_timer(hwnd);
+                        }
+                    }
+                }
+            });
+            return;
+        }
+
         let chosen = UI.with(|slot| {
             let b = slot.borrow();
             let rt = b.as_ref()?;
@@ -952,6 +985,19 @@ fn dispatch_async_providers_if_needed(hwnd: HWND, rt: &mut UiRuntime) {
     if rt.state.needs_media_query() {
         media_winrt::query_sessions_async(hwnd.0 as isize, Arc::clone(&rt.shared_media));
     }
+    if let Some((pid, cmd, query)) = rt.state.take_pending_external_plugin() {
+        let timeout = rt.state.config.plugins.default_timeout_ms;
+        rt.state.plugins.dispatch_external_query(
+            hwnd.0 as isize,
+            &pid,
+            &cmd,
+            query,
+            timeout,
+            Arc::clone(&rt.shared_plugin_results),
+        );
+    } else {
+        rt.state.plugins.cancel_pending_async();
+    }
 }
 
 fn ensure_process_snapshot_if_needed(rt: &mut UiRuntime) {
@@ -1000,6 +1046,50 @@ fn execute_action_detached(hwnd: HWND, action: &Action) -> ActionOutcome {
         Action::CopyText(text) => {
             clipboard::set_text(hwnd, text);
             ActionOutcome::Hide
+        }
+        Action::PasteText(text) => {
+            clipboard::set_text(hwnd, text);
+            clipboard::paste_ctrl_v_delayed();
+            ActionOutcome::Hide
+        }
+        Action::ShowPanel { title, body } => {
+            UI.with(|slot| {
+                if let Ok(mut b) = slot.try_borrow_mut() {
+                    if let Some(rt) = b.as_mut() {
+                        rt.state.output_panel = Some(OutputPanel::new(title.clone(), body.clone()));
+                    }
+                }
+            });
+            ActionOutcome::Redraw
+        }
+        Action::ShowToast(msg) => {
+            set_status(msg.clone());
+            ActionOutcome::Redraw
+        }
+        Action::RunPluginExec {
+            program,
+            args,
+            cwd,
+            timeout_ms,
+            ..
+        } => {
+            let shared = UI.with(|slot| {
+                slot.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|rt| Arc::clone(&rt.shared_plugin_action)))
+            });
+            if let Some(shared) = shared {
+                set_status("Running plugin action...".to_string());
+                plugins::run_plugin_exec_async(
+                    hwnd.0 as isize,
+                    program.clone(),
+                    args.clone(),
+                    cwd.clone(),
+                    *timeout_ms,
+                    shared,
+                );
+            }
+            ActionOutcome::Redraw
         }
         Action::OpenUrl(url) => match process_exec::launch_target(hwnd, url, false) {
             Ok(()) => ActionOutcome::Hide,
@@ -1324,6 +1414,97 @@ fn execute_command_detached(hwnd: HWND, raw: &str) -> ActionOutcome {
                 }
             });
             ActionOutcome::Redraw
+        }
+        "plugins" | "plugin" | "pl" => {
+            let sub = args
+                .positional
+                .first()
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            match sub.as_str() {
+                "folder" | "dir" => {
+                    let dir = config::plugins_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let dir_str = dir.to_string_lossy().to_string();
+                    match process_exec::launch_target(hwnd, &dir_str, false) {
+                        Ok(()) => ActionOutcome::Hide,
+                        Err(err) => {
+                            set_ui_status(err);
+                            ActionOutcome::Redraw
+                        }
+                    }
+                }
+                "reload" => {
+                    let count = UI.with(|slot| {
+                        let Ok(mut b) = slot.try_borrow_mut() else {
+                            return 0;
+                        };
+                        let Some(rt) = b.as_mut() else { return 0 };
+                        rt.state
+                            .plugins
+                            .reload(&config::plugins_dir(), &rt.state.config.plugins.disabled);
+                        rt.state.refresh_results();
+                        rt.state.plugins.plugins.len()
+                    });
+                    set_ui_status(format!("Reloaded {count} plugin(s)."));
+                    ActionOutcome::Redraw
+                }
+                "toggle" => {
+                    let Some(target_id) = args.positional.get(1).map(|s| s.to_ascii_lowercase()) else {
+                        return ActionOutcome::Redraw;
+                    };
+                    let msg = UI.with(|slot| {
+                        let Ok(mut b) = slot.try_borrow_mut() else {
+                            return None;
+                        };
+                        let rt = b.as_mut()?;
+                        let prev_sel = rt.state.selected_index;
+                        let prev_scroll = rt.state.scroll_offset;
+                        let disabled = &mut rt.state.config.plugins.disabled;
+                        let now_enabled = if let Some(pos) = disabled
+                            .iter()
+                            .position(|d| d.eq_ignore_ascii_case(&target_id))
+                        {
+                            disabled.remove(pos);
+                            true
+                        } else {
+                            disabled.push(target_id.clone());
+                            false
+                        };
+                        let save_res = config::persist_disabled_plugins(disabled);
+                        rt.state
+                            .plugins
+                            .reload(&config::plugins_dir(), &rt.state.config.plugins.disabled);
+                        rt.state.refresh_results();
+                        if !rt.state.results.is_empty() {
+                            rt.state.selected_index = prev_sel.min(rt.state.results.len() - 1);
+                            rt.state.scroll_offset = prev_scroll;
+                            rt.state.keep_selection_in_viewport();
+                        }
+                        let state_str = if now_enabled { "Enabled" } else { "Disabled" };
+                        Some(match save_res {
+                            Ok(()) => format!("{state_str} plugin '{target_id}'."),
+                            Err(err) => format!("{state_str} plugin '{target_id}' (save warning: {err})"),
+                        })
+                    });
+                    if let Some(m) = msg {
+                        set_ui_status(m);
+                    }
+                    ActionOutcome::Redraw
+                }
+                _ => {
+                    UI.with(|slot| {
+                        if let Ok(mut b) = slot.try_borrow_mut() {
+                            if let Some(rt) = b.as_mut() {
+                                rt.state.input.clear();
+                                rt.state.input.insert_str("/plugins ");
+                                rt.state.on_input_changed();
+                            }
+                        }
+                    });
+                    ActionOutcome::Redraw
+                }
+            }
         }
         "autostart" => {
             let msg = match ToggleTarget::parse(args.positional.first().map(String::as_str)) {
@@ -1985,6 +2166,90 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     }
                 }
             });
+            LRESULT(0)
+        }
+        WM_APP_PLUGIN_READY => {
+            UI.with(|slot| {
+                if let Ok(mut borrow) = slot.try_borrow_mut() {
+                    if let Some(rt) = borrow.as_mut() {
+                        let ready = rt
+                            .shared_plugin_results
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take());
+                        if let Some((job_gen, items)) = ready {
+                            if job_gen == rt.state.plugins.current_generation() {
+                                rt.state.set_plugin_async_results(items);
+                                if rt.state.visible {
+                                    resize_and_redraw(hwnd, rt);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_PLUGIN_ACTION_READY => {
+            let outcome = UI.with(|slot| {
+                slot.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().and_then(|rt| rt.shared_plugin_action.lock().ok().and_then(|mut g| g.take())))
+            });
+            if let Some(outcome) = outcome {
+                match outcome {
+                    PluginActionOutcome::Copy { text, toast, hide } => {
+                        clipboard::set_text(hwnd, &text);
+                        if hide {
+                            hide_window(hwnd);
+                        } else {
+                            set_ui_status(toast.unwrap_or_else(|| format!("Copied: {text}")));
+                            UI.with(|slot| {
+                                if let Ok(mut b) = slot.try_borrow_mut() {
+                                    if let Some(rt) = b.as_mut() {
+                                        if rt.state.visible {
+                                            resize_and_redraw(hwnd, rt);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    PluginActionOutcome::Paste { text } => {
+                        clipboard::set_text(hwnd, &text);
+                        hide_window(hwnd);
+                        clipboard::paste_ctrl_v_delayed();
+                    }
+                    PluginActionOutcome::Panel { title, body } => {
+                        UI.with(|slot| {
+                            if let Ok(mut b) = slot.try_borrow_mut() {
+                                if let Some(rt) = b.as_mut() {
+                                    rt.state.output_panel = Some(OutputPanel::new(title, body));
+                                    if rt.state.visible {
+                                        resize_and_redraw(hwnd, rt);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    PluginActionOutcome::OpenUrl(url) => {
+                        let _ = process_exec::launch_target(hwnd, &url, false);
+                        hide_window(hwnd);
+                    }
+                    PluginActionOutcome::Toast(msg) => {
+                        set_ui_status(msg);
+                        UI.with(|slot| {
+                            if let Ok(mut b) = slot.try_borrow_mut() {
+                                if let Some(rt) = b.as_mut() {
+                                    if rt.state.visible {
+                                        resize_and_redraw(hwnd, rt);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
             LRESULT(0)
         }
         WM_APP_CONFIG_CHANGED => {

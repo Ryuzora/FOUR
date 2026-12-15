@@ -50,6 +50,12 @@ pub const WM_APP_UPDATE_READY: u32 = WM_APP + 9;
 /// Custom Win32 message posted when an async system-control command completes.
 pub const WM_APP_SYS_STATUS: u32 = WM_APP + 10;
 
+/// Custom Win32 message posted when an async external plugin query finishes.
+pub const WM_APP_PLUGIN_READY: u32 = WM_APP + 11;
+
+/// Custom Win32 message posted when an async plugin action (`exec`, e.g. color picker) finishes.
+pub const WM_APP_PLUGIN_ACTION_READY: u32 = WM_APP + 12;
+
 /// Converts a Rust `&str` into a NUL-terminated UTF-16 `Vec<u16>` for Win32 `*W` APIs.
 pub fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

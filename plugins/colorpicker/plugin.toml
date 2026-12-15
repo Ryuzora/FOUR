@@ -1,0 +1,22 @@
+[plugin]
+name = "Screen Color Picker"
+version = "1.0.0"
+author = "Ryuzora"
+description = "Pick any pixel color from your screen and copy its #RRGGBB hex code"
+timeout_ms = 30000
+
+[[commands]]
+command = "color"
+aliases = ["pick", "eyedropper"]
+usage = "/color"
+description = "Click any pixel on screen to copy #RRGGBB (Esc / Right-Click to cancel)"
+primary_hint = "Pick Pixel"
+secondary_hint = "Plugin Folder"
+help = """Launches a transparent crosshair overlay across all monitors.
+• Left-click any pixel to capture and copy its #RRGGBB hex code (also shows rgb() in the footer)
+• Right-click or press Esc to cancel"""
+icon = "PALETTE"
+action = "exec"
+exec_program = "powershell.exe"
+exec_args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "{plugin_dir}\\pick.ps1"]
+timeout_ms = 30000

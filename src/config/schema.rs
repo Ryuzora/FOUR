@@ -19,6 +19,7 @@ pub struct FourConfig {
     pub theme: ThemeConfig,
     pub files: FilesConfig,
     pub image: ImageConfig,
+    pub plugins: PluginsConfig,
     pub search_engines: HashMap<String, SearchEngineEntry>,
     pub aliases: HashMap<String, String>,
     /// Loaded from `%APPDATA%\FOUR\themes\*.toml` (keyed by lowercase filename stem).
@@ -52,6 +53,7 @@ impl Default for FourConfig {
             theme: ThemeConfig::default(),
             files: FilesConfig::default(),
             image: ImageConfig::default(),
+            plugins: PluginsConfig::default(),
             search_engines,
             aliases,
             custom_themes: HashMap::new(),
@@ -162,7 +164,7 @@ impl Default for LayoutConfig {
             icon_size: 28.0,
             show_logo: true,
             show_results_when_empty: false,
-            show_footer: "auto".to_string(),
+            show_footer: "always".to_string(),
             badge_style: "icons".to_string(),
             animate_show: true,
         }
@@ -375,6 +377,24 @@ impl Default for ImageConfig {
             save_dir: r"%USERPROFILE%\Pictures\FOUR".to_string(),
             lens_url: "https://lens.google.com/".to_string(),
             ocr_max_dimension: 2048,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginsConfig {
+    /// Plugin folder IDs disabled by the user via `/plugins`.
+    pub disabled: Vec<String>,
+    /// Default timeout in milliseconds for external process plugins.
+    pub default_timeout_ms: u64,
+}
+
+impl Default for PluginsConfig {
+    fn default() -> Self {
+        Self {
+            disabled: Vec::new(),
+            default_timeout_ms: 3000,
         }
     }
 }
