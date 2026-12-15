@@ -2,6 +2,7 @@
 
 pub mod schema;
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,65 @@ pub fn config_file_path() -> PathBuf {
     config_dir().join("config.toml")
 }
 
+/// Returns `%APPDATA%\FOUR\themes` (where users drop custom `<name>.toml` theme files).
+pub fn themes_dir() -> PathBuf {
+    config_dir().join("themes")
+}
+
+/// Scans `dir` (`%APPDATA%\FOUR\themes\`) for `*.toml` custom theme files.
+/// Keyed by lowercase filename stem (e.g. `catppuccin.toml` -> `"catppuccin"`).
+pub fn load_custom_themes(dir: &Path) -> HashMap<String, schema::CustomThemeFile> {
+    let _ = fs::create_dir_all(dir);
+    let mut map = HashMap::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_toml = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("toml"))
+            .unwrap_or(false);
+        if !is_toml {
+            continue;
+        }
+        let Some(stem) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+        else {
+            continue;
+        };
+        if stem.is_empty() {
+            continue;
+        }
+        match fs::read_to_string(&path) {
+            Ok(raw) => match parse_theme_toml(&raw, &stem) {
+                Ok(theme_file) => {
+                    map.insert(stem, theme_file);
+                }
+                Err(err) => {
+                    logger::error(&format!("Skipping invalid theme {}: {err}", path.display()));
+                }
+            },
+            Err(err) => {
+                logger::error(&format!("Could not read theme {}: {err}", path.display()));
+            }
+        }
+    }
+    map
+}
+
+pub fn parse_theme_toml(text: &str, fallback_name: &str) -> Result<schema::CustomThemeFile, String> {
+    let mut parsed: schema::CustomThemeFile =
+        toml::from_str(text).map_err(|e| format!("{e}"))?;
+    if parsed.name.trim().is_empty() {
+        parsed.name = fallback_name.to_string();
+    }
+    Ok(parsed)
+}
+
 /// Ensures `%APPDATA%\FOUR\config.toml` exists (writing the commented default on first run)
 /// and parses it. On syntax error, returns `(default, Some(err))` so the caller can show the banner.
 pub fn load_or_create() -> (FourConfig, Option<String>) {
@@ -45,18 +105,28 @@ pub fn load_or_create() -> (FourConfig, Option<String>) {
         }
     }
 
+    let _ = fs::create_dir_all(themes_dir());
+
     match load_from_path(&path) {
         Ok(cfg) => (cfg, None),
         Err(err) => {
             logger::error(&format!("Config parse error (using defaults): {err}"));
-            (FourConfig::default(), Some(err))
+            let mut fallback = FourConfig::default();
+            fallback.custom_themes = load_custom_themes(&themes_dir());
+            (fallback, Some(err))
         }
     }
 }
 
 pub fn load_from_path(path: &Path) -> Result<FourConfig, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("Failed to read config.toml: {e}"))?;
-    parse_toml(&text)
+    let mut cfg = parse_toml(&text)?;
+    let t_dir = path
+        .parent()
+        .map(|p| p.join("themes"))
+        .unwrap_or_else(themes_dir);
+    cfg.custom_themes = load_custom_themes(&t_dir);
+    Ok(cfg)
 }
 
 pub fn parse_toml(text: &str) -> Result<FourConfig, String> {
@@ -133,21 +203,22 @@ fn update_theme_mode_in_toml(toml_text: &str, new_mode: &str) -> String {
     joined
 }
 
-/// Starts a kernel `ReadDirectoryChangesW` watcher on `%APPDATA%\FOUR\` that posts
-/// `WM_APP_CONFIG_CHANGED` whenever `config.toml` is modified. Zero idle CPU.
+/// Starts a kernel `ReadDirectoryChangesW` watcher on `%APPDATA%\FOUR\` (including `themes\`)
+/// that posts `WM_APP_CONFIG_CHANGED` whenever `config.toml` or any `themes\*.toml` changes. Zero idle CPU.
 pub fn start_config_watcher(hwnd_raw: isize) -> Option<RecommendedWatcher> {
     let dir = config_dir();
     let _ = fs::create_dir_all(&dir);
+    let _ = fs::create_dir_all(themes_dir());
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(event) = res {
-            let touches_config = event.paths.iter().any(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.eq_ignore_ascii_case("config.toml"))
+            let touches_toml = event.paths.iter().any(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("toml"))
                     .unwrap_or(false)
             });
-            if touches_config
+            if touches_toml
                 && (event.kind.is_modify() || event.kind.is_create() || event.kind.is_remove())
             {
                 // SAFETY: Posting custom WM_APP message to our main window is thread-safe.
@@ -164,7 +235,7 @@ pub fn start_config_watcher(hwnd_raw: isize) -> Option<RecommendedWatcher> {
     })
     .ok()?;
 
-    if let Err(err) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
+    if let Err(err) = watcher.watch(&dir, RecursiveMode::Recursive) {
         logger::error(&format!("Failed to watch config dir: {err}"));
         return None;
     }
@@ -211,5 +282,32 @@ mod tests {
         let parsed = parse_toml(&updated).unwrap();
         assert_eq!(parsed.theme.mode, "catppuccin");
         assert!(updated.contains("# FOUR Launcher Configuration"));
+    }
+
+    #[test]
+    fn custom_theme_file_parses_flat_and_sectioned_colors() {
+        let flat = r##"
+            name = "Catppuccin Mocha"
+            is_dark = true
+            bg_gradient = ["#1E1E2E", "#181825"]
+            accent = "#CBA6F7"
+        "##;
+        let t1 = parse_theme_toml(flat, "catppuccin").unwrap();
+        assert_eq!(t1.name, "Catppuccin Mocha");
+        assert!(t1.is_dark);
+        let m1 = t1.merged_colors();
+        assert_eq!(m1.accent.as_deref(), Some("#CBA6F7"));
+        assert!(m1.bg_gradient.is_some());
+
+        let sectioned = r##"
+            name = "Latte"
+            is_dark = false
+            [colors]
+            bg = "#EFF1F5"
+            accent = "#8839EF"
+        "##;
+        let t2 = parse_theme_toml(sectioned, "latte").unwrap();
+        assert!(!t2.is_dark);
+        assert_eq!(t2.merged_colors().bg.as_deref(), Some("#EFF1F5"));
     }
 }

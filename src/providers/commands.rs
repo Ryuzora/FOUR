@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::config::schema::THEME_PRESETS;
+use crate::config::schema::BUILTIN_THEMES;
 use crate::core::command_args::{CommandArgs, CommandSpec};
 use crate::core::ranker::substring_utf16_indices;
 use crate::core::router::SearchEngine;
@@ -64,13 +64,14 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "config",
         aliases: &["cfg"],
-        usage: "/config [folder]",
-        description: "Open config.toml in your editor (or open the config folder)",
-        help_detail: "Usage: /config [folder]\n\
+        usage: "/config [folder|themes]",
+        description: "Open config.toml in your editor (or open config / themes folder)",
+        help_detail: "Usage: /config [folder|themes]\n\
                       • /config        — opens %APPDATA%\\FOUR\\config.toml in your default editor\n\
-                      • /config folder — opens %APPDATA%\\FOUR\\ in Windows Explorer",
+                      • /config folder — opens %APPDATA%\\FOUR\\ in Windows Explorer\n\
+                      • /config themes — opens %APPDATA%\\FOUR\\themes\\ to add custom .toml themes",
         requires_image: false,
-        completions: &["folder"],
+        completions: &["folder", "themes"],
     },
     CommandSpec {
         name: "reload",
@@ -85,13 +86,14 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "theme",
         aliases: &[],
-        usage: "/theme [emerald|dark|catppuccin|tokyonight|nord|rosepine|light|system]",
-        description: "Switch theme preset live and save it to config.toml",
-        help_detail: "Usage: /theme <preset>\n\
-                      Presets: emerald, dark, catppuccin, tokyonight, nord, rosepine, light, system\n\
-                      Your choice is saved automatically to %APPDATA%\\FOUR\\config.toml!",
+        usage: "/theme [<name>|folder]",
+        description: "Switch built-in or custom .toml theme live and save to config.toml",
+        help_detail: "Usage: /theme [<name>|folder]\n\
+                      • Built-in presets: emerald, dark, light, system\n\
+                      • Custom themes: drop `<name>.toml` into %APPDATA%\\FOUR\\themes\\ (run `/theme folder` or `/config themes`)\n\
+                      • Your active theme is saved automatically to %APPDATA%\\FOUR\\config.toml!",
         requires_image: false,
-        completions: THEME_PRESETS,
+        completions: BUILTIN_THEMES,
     },
     CommandSpec {
         name: "autostart",
@@ -442,8 +444,13 @@ pub fn query_commands(raw: &str, engines: &[SearchEngine]) -> Vec<ResultItem> {
     out
 }
 
-/// Computes `Tab` autocomplete for `/commands`, `/search_engines`, and parameter completions.
-pub fn autocomplete(raw: &str, engines: &[SearchEngine]) -> Option<String> {
+/// Computes `Tab` autocomplete for `/commands`, `/search_engines`, and parameter completions
+/// (including user custom `.toml` theme names for `/theme`).
+pub fn autocomplete(
+    raw: &str,
+    engines: &[SearchEngine],
+    custom_theme_names: &[String],
+) -> Option<String> {
     let body = raw.trim_start().strip_prefix('/')?;
     if !body.contains(' ') {
         let q = body.to_ascii_lowercase();
@@ -466,6 +473,23 @@ pub fn autocomplete(raw: &str, engines: &[SearchEngine]) -> Option<String> {
     let cmd_name = parts.next()?.to_ascii_lowercase();
     let arg_prefix = parts.next()?.trim_start().to_ascii_lowercase();
     let spec = find_spec(&cmd_name)?;
+
+    if spec.name == "theme" {
+        if let Some(builtin) = BUILTIN_THEMES.iter().find(|c| c.starts_with(&arg_prefix)) {
+            return Some(format!("/theme {builtin}"));
+        }
+        if let Some(custom) = custom_theme_names
+            .iter()
+            .find(|c| c.starts_with(&arg_prefix))
+        {
+            return Some(format!("/theme {custom}"));
+        }
+        if "folder".starts_with(&arg_prefix) {
+            return Some("/theme folder".to_string());
+        }
+        return None;
+    }
+
     let completion = spec
         .completions
         .iter()
@@ -662,16 +686,30 @@ mod tests {
     #[test]
     fn tab_autocomplete_completes_commands_search_engines_and_params() {
         let engines = SearchEngine::defaults();
-        assert_eq!(autocomplete("/he", &engines), Some("/help ".to_string()));
+        let custom = vec!["catppuccin".to_string(), "tokyonight".to_string()];
         assert_eq!(
-            autocomplete("/help pre", &engines),
+            autocomplete("/he", &engines, &custom),
+            Some("/help ".to_string())
+        );
+        assert_eq!(
+            autocomplete("/help pre", &engines, &custom),
             Some("/help prefixes".to_string())
         );
         assert_eq!(
-            autocomplete("/theme da", &engines),
+            autocomplete("/theme da", &engines, &custom),
             Some("/theme dark".to_string())
         );
-        assert_eq!(autocomplete("/yt", &engines), Some("/youtube ".to_string()));
-        assert_eq!(autocomplete("/you", &engines), Some("/youtube ".to_string()));
+        assert_eq!(
+            autocomplete("/theme ca", &engines, &custom),
+            Some("/theme catppuccin".to_string())
+        );
+        assert_eq!(
+            autocomplete("/yt", &engines, &custom),
+            Some("/youtube ".to_string())
+        );
+        assert_eq!(
+            autocomplete("/you", &engines, &custom),
+            Some("/youtube ".to_string())
+        );
     }
 }

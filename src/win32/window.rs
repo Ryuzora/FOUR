@@ -85,6 +85,8 @@ struct UiRuntime {
     anchor_x: i32,
     anchor_y: i32,
     last_mouse_phys: (i16, i16),
+    applied_mode: String,
+    applied_dwm_dark: Option<bool>,
 }
 
 thread_local! {
@@ -111,7 +113,7 @@ pub fn run(initial_config: FourConfig, initial_error: Option<String>) -> Result<
 
     // 3. Create hidden borderless window with WS_EX_NOREDIRECTIONBITMAP for DirectComposition.
     let hwnd = create_hidden_window(initial_config.window.width as i32)?;
-    apply_win11_styling(hwnd, &initial_config.theme);
+    apply_win11_styling(hwnd, &initial_config.theme, &initial_config.custom_themes);
 
     // 4. Load cached app index (< 1 ms) and initialize Direct2D + DirectComposition renderer.
     let mut state = AppState::default();
@@ -133,7 +135,7 @@ pub fn run(initial_config: FourConfig, initial_error: Option<String>) -> Result<
     let init_w = state.config.window.width.round() as u32;
     let init_h = renderer::desired_logical_height(&state).round() as u32;
     let mut d2d = Renderer::new(hwnd, init_w, init_h, 96.0)?;
-    d2d.apply_theme(&state.config.theme);
+    d2d.apply_theme(&state.config.theme, &state.config.custom_themes);
 
     UI.with(|slot| {
         *slot.borrow_mut() = Some(UiRuntime {
@@ -151,6 +153,8 @@ pub fn run(initial_config: FourConfig, initial_error: Option<String>) -> Result<
             anchor_x: 300,
             anchor_y: 200,
             last_mouse_phys: (-1, -1),
+            applied_mode: String::new(),
+            applied_dwm_dark: None,
         });
     });
 
@@ -248,9 +252,16 @@ fn create_hidden_window(width: i32) -> Result<HWND, String> {
 }
 
 /// Applies Windows 11 rounded corners, immersive dark/light mode, and Mica/Acrylic/Solid backdrop.
-fn apply_win11_styling(hwnd: HWND, theme: &config::schema::ThemeConfig) {
-    let is_dark =
-        config::schema::resolve_preset(&theme.mode, autostart::is_system_dark_mode()).is_dark;
+fn apply_win11_styling(
+    hwnd: HWND,
+    theme: &config::schema::ThemeConfig,
+    custom_themes: &std::collections::HashMap<String, config::schema::CustomThemeFile>,
+) {
+    let is_dark = config::schema::resolve_is_dark(
+        &theme.mode,
+        custom_themes,
+        autostart::is_system_dark_mode(),
+    );
     let backdrop: DWM_SYSTEMBACKDROP_TYPE = match theme.backdrop.to_ascii_lowercase().as_str() {
         "acrylic" => DWMSBT_TRANSIENTWINDOW,
         "solid" | "none" => DWMSBT_NONE,
@@ -288,6 +299,19 @@ fn apply_win11_styling(hwnd: HWND, theme: &config::schema::ThemeConfig) {
             DWMWA_SYSTEMBACKDROP_TYPE,
             (&backdrop as *const DWM_SYSTEMBACKDROP_TYPE).cast::<c_void>(),
             size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        );
+    }
+}
+
+fn set_dwm_dark_mode(hwnd: HWND, is_dark: bool) {
+    let dark_mode: i32 = if is_dark { 1 } else { 0 };
+    // SAFETY: Updates DWM immersive dark/light attribute when live-previewing across dark/light themes.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_mode as *const i32).cast::<c_void>(),
+            size_of::<i32>() as u32,
         );
     }
 }
@@ -347,6 +371,7 @@ fn hide_window(hwnd: HWND) {
                 if rt.state.visible {
                     rt.file_worker.cancel();
                     rt.state.on_hide();
+                    sync_effective_theme(hwnd, rt);
                     should_hide = true;
                 }
             }
@@ -401,7 +426,33 @@ fn resize_and_redraw(hwnd: HWND, rt: &mut UiRuntime) {
     render_now(rt, phys_w as u32, phys_h as u32);
 }
 
+fn sync_effective_theme(hwnd: HWND, rt: &mut UiRuntime) {
+    let eff_mode = rt.state.effective_theme_mode().trim().to_ascii_lowercase();
+    if rt.applied_mode != eff_mode {
+        let is_dark = config::schema::resolve_is_dark(
+            &eff_mode,
+            &rt.state.config.custom_themes,
+            autostart::is_system_dark_mode(),
+        );
+        if rt.applied_dwm_dark != Some(is_dark) {
+            set_dwm_dark_mode(hwnd, is_dark);
+            rt.applied_dwm_dark = Some(is_dark);
+        }
+        if let Some(ref mut r) = rt.renderer {
+            r.set_palette_mode(
+                &rt.state.config.theme,
+                &eff_mode,
+                &rt.state.config.custom_themes,
+            );
+        }
+        rt.applied_mode = eff_mode;
+    }
+}
+
 fn render_now(rt: &mut UiRuntime, phys_w: u32, phys_h: u32) {
+    if let Some(hwnd) = rt.renderer.as_ref().map(Renderer::hwnd) {
+        sync_effective_theme(hwnd, rt);
+    }
     let Some(ref mut r) = rt.renderer else { return };
     if let Err(err) = r.resize(phys_w, phys_h, rt.current_dpi) {
         logger::error(&err);
@@ -412,8 +463,17 @@ fn render_now(rt: &mut UiRuntime, phys_w: u32, phys_h: u32) {
         Ok(true) => {
             // Device lost (D2DERR_RECREATE_TARGET) — recreate cleanly.
             let hwnd = r.hwnd();
+            rt.applied_mode.clear();
             rt.renderer = Renderer::new(hwnd, phys_w, phys_h, rt.current_dpi).ok();
             if let Some(ref mut rebuilt) = rt.renderer {
+                rebuilt.apply_theme(&rt.state.config.theme, &rt.state.config.custom_themes);
+                let eff_mode = rt.state.effective_theme_mode().trim().to_ascii_lowercase();
+                rebuilt.set_palette_mode(
+                    &rt.state.config.theme,
+                    &eff_mode,
+                    &rt.state.config.custom_themes,
+                );
+                rt.applied_mode = eff_mode;
                 let _ = rebuilt.render(&rt.state);
             }
         }
@@ -1113,17 +1173,22 @@ fn execute_command_detached(hwnd: HWND, raw: &str) -> ActionOutcome {
         }
         "quit" | "exit" | "q" => ActionOutcome::Quit,
         "config" | "cfg" => {
-            let open_folder = args
+            let sub = args
                 .positional
                 .first()
-                .map(|s| s.eq_ignore_ascii_case("folder") || s.eq_ignore_ascii_case("dir"))
-                .unwrap_or(false);
-            let target = if open_folder {
-                config::config_dir()
-            } else {
-                // Ensure config.toml exists before opening it.
-                let _ = config::load_or_create();
-                config::config_file_path()
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let target = match sub.as_str() {
+                "folder" | "dir" => config::config_dir(),
+                "themes" | "theme" => {
+                    let dir = config::themes_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    dir
+                }
+                _ => {
+                    let _ = config::load_or_create();
+                    config::config_file_path()
+                }
             };
             let target_str = target.to_string_lossy().to_string();
             match process_exec::launch_target(hwnd, &target_str, false) {
@@ -1175,22 +1240,55 @@ fn execute_command_detached(hwnd: HWND, raw: &str) -> ActionOutcome {
             ActionOutcome::Redraw
         }
         "theme" => {
-            let mode = args
-                .positional
-                .first()
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_else(|| "emerald".to_string());
-            if !config::schema::THEME_PRESETS.contains(&mode.as_str()) {
-                let list = config::schema::THEME_PRESETS.join(" | ");
+            let Some(mode) = args.positional.first().map(|s| s.to_ascii_lowercase()) else {
+                // Running `/theme` without an argument opens the interactive theme picker!
                 UI.with(|slot| {
                     if let Ok(mut b) = slot.try_borrow_mut() {
                         if let Some(rt) = b.as_mut() {
-                            rt.state.status_message = Some(format!("Usage: /theme {list}"));
+                            rt.state.config.custom_themes =
+                                config::load_custom_themes(&config::themes_dir());
+                            rt.state.input.clear();
+                            rt.state.input.insert_str("/theme ");
+                            rt.state.on_input_changed();
+                        }
+                    }
+                });
+                return ActionOutcome::Redraw;
+            };
+
+            if matches!(mode.as_str(), "folder" | "dir" | "themes") {
+                let dir = config::themes_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let dir_str = dir.to_string_lossy().to_string();
+                return match process_exec::launch_target(hwnd, &dir_str, false) {
+                    Ok(()) => ActionOutcome::Hide,
+                    Err(err) => {
+                        set_ui_status(err);
+                        ActionOutcome::Redraw
+                    }
+                };
+            }
+
+            // Refresh custom themes folder on demand in case a .toml file was just dropped in.
+            let fresh_custom = config::load_custom_themes(&config::themes_dir());
+            let valid = config::schema::BUILTIN_THEMES.contains(&mode.as_str())
+                || fresh_custom.contains_key(&mode);
+
+            if !valid {
+                UI.with(|slot| {
+                    if let Ok(mut b) = slot.try_borrow_mut() {
+                        if let Some(rt) = b.as_mut() {
+                            rt.state.config.custom_themes = fresh_custom;
+                            let list = rt.state.config.available_theme_names().join(" | ");
+                            rt.state.status_message = Some(format!(
+                                "Theme '{mode}' not found. Available: {list} (or `/theme folder`)"
+                            ));
                         }
                     }
                 });
                 return ActionOutcome::Redraw;
             }
+
             let persist_note = match config::persist_theme_mode(&mode) {
                 Ok(()) => format!("Switched & saved theme to '{mode}'."),
                 Err(err) => format!("Switched theme to '{mode}' (save warning: {err})"),
@@ -1198,10 +1296,28 @@ fn execute_command_detached(hwnd: HWND, raw: &str) -> ActionOutcome {
             UI.with(|slot| {
                 if let Ok(mut b) = slot.try_borrow_mut() {
                     if let Some(rt) = b.as_mut() {
+                        let prev_sel = rt.state.selected_index;
+                        let prev_scroll = rt.state.scroll_offset;
+                        rt.state.config.custom_themes = fresh_custom;
                         rt.state.config.theme.mode = mode.clone();
-                        apply_win11_styling(hwnd, &rt.state.config.theme);
+                        rt.applied_mode.clear();
+                        rt.applied_dwm_dark = None;
+                        apply_win11_styling(
+                            hwnd,
+                            &rt.state.config.theme,
+                            &rt.state.config.custom_themes,
+                        );
                         if let Some(ref mut r) = rt.renderer {
-                            r.apply_theme(&rt.state.config.theme);
+                            r.apply_theme(
+                                &rt.state.config.theme,
+                                &rt.state.config.custom_themes,
+                            );
+                        }
+                        rt.state.refresh_results();
+                        if !rt.state.results.is_empty() {
+                            rt.state.selected_index = prev_sel.min(rt.state.results.len() - 1);
+                            rt.state.scroll_offset = prev_scroll;
+                            rt.state.keep_selection_in_viewport();
                         }
                         rt.state.status_message = Some(persist_note);
                     }
@@ -1662,9 +1778,11 @@ fn reload_config_live(hwnd: HWND) {
                         let _ = autostart::set_autostart(new_cfg.general.start_on_login);
                     }
 
-                    apply_win11_styling(hwnd, &new_cfg.theme);
+                    rt.applied_mode.clear();
+                    rt.applied_dwm_dark = None;
+                    apply_win11_styling(hwnd, &new_cfg.theme, &new_cfg.custom_themes);
                     if let Some(ref mut r) = rt.renderer {
-                        r.apply_theme(&new_cfg.theme);
+                        r.apply_theme(&new_cfg.theme, &new_cfg.custom_themes);
                     }
                     rt.state.apply_config(new_cfg);
                     logger::info("Live-reloaded config.toml successfully.");

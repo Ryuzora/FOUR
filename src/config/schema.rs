@@ -8,16 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::router::SearchEngine;
 
-pub const THEME_PRESETS: &[&str] = &[
-    "emerald",
-    "dark",
-    "catppuccin",
-    "tokyonight",
-    "nord",
-    "rosepine",
-    "light",
-    "system",
-];
+pub const BUILTIN_THEMES: &[&str] = &["emerald", "dark", "light", "system"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -30,6 +21,9 @@ pub struct FourConfig {
     pub image: ImageConfig,
     pub search_engines: HashMap<String, SearchEngineEntry>,
     pub aliases: HashMap<String, String>,
+    /// Loaded from `%APPDATA%\FOUR\themes\*.toml` (keyed by lowercase filename stem).
+    #[serde(skip)]
+    pub custom_themes: HashMap<String, CustomThemeFile>,
 }
 
 impl Default for FourConfig {
@@ -60,11 +54,26 @@ impl Default for FourConfig {
             image: ImageConfig::default(),
             search_engines,
             aliases,
+            custom_themes: HashMap::new(),
         }
     }
 }
 
 impl FourConfig {
+    /// Returns all available theme names in display order:
+    /// the 4 built-in presets followed by sorted custom `.toml` theme names.
+    pub fn available_theme_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = BUILTIN_THEMES.iter().map(|s| (*s).to_string()).collect();
+        let mut custom: Vec<String> = self
+            .custom_themes
+            .keys()
+            .filter(|k| !BUILTIN_THEMES.contains(&k.as_str()))
+            .cloned()
+            .collect();
+        custom.sort();
+        names.extend(custom);
+        names
+    }
     pub fn to_search_engines(&self) -> Vec<SearchEngine> {
         let mut out: Vec<SearchEngine> = self
             .search_engines
@@ -163,7 +172,7 @@ impl Default for LayoutConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
-    /// Preset name: "emerald" | "dark" | "catppuccin" | "tokyonight" | "nord" | "rosepine" | "light" | "system"
+    /// Built-in preset ("emerald" | "dark" | "light" | "system") OR custom filename stem from `%APPDATA%\FOUR\themes\<name>.toml`.
     pub mode: String,
     pub backdrop: String, // "mica" | "acrylic" | "solid"
     pub font_ui: String,
@@ -203,6 +212,49 @@ pub struct ThemeColorOverrides {
     pub placeholder: Option<String>,
     pub accent: Option<String>,
     pub selection_bg: Option<String>,
+}
+
+/// Standalone `.toml` theme file loaded from `%APPDATA%\FOUR\themes\<id>.toml`.
+/// Supports either top-level color keys (`bg_gradient = [...]`, `accent = "#..."`)
+/// or a nested `[colors]` section.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomThemeFile {
+    pub name: String,
+    pub is_dark: bool,
+    #[serde(flatten)]
+    pub flat_colors: ThemeColorOverrides,
+    #[serde(default)]
+    pub colors: ThemeColorOverrides,
+}
+
+impl Default for CustomThemeFile {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            is_dark: true,
+            flat_colors: ThemeColorOverrides::default(),
+            colors: ThemeColorOverrides::default(),
+        }
+    }
+}
+
+impl CustomThemeFile {
+    /// Merges `[colors]` and top-level color fields (`[colors]` wins if both are specified).
+    pub fn merged_colors(&self) -> ThemeColorOverrides {
+        let a = &self.colors;
+        let b = &self.flat_colors;
+        ThemeColorOverrides {
+            bg: a.bg.clone().or_else(|| b.bg.clone()),
+            bg_gradient: a.bg_gradient.clone().or_else(|| b.bg_gradient.clone()),
+            border: a.border.clone().or_else(|| b.border.clone()),
+            text: a.text.clone().or_else(|| b.text.clone()),
+            subtext: a.subtext.clone().or_else(|| b.subtext.clone()),
+            placeholder: a.placeholder.clone().or_else(|| b.placeholder.clone()),
+            accent: a.accent.clone().or_else(|| b.accent.clone()),
+            selection_bg: a.selection_bg.clone().or_else(|| b.selection_bg.clone()),
+        }
+    }
 }
 
 /// Concrete RGBA colors resolved from a preset + user overrides (0..=255 RGB, 0.0..=1.0 alpha).
@@ -258,50 +310,6 @@ pub fn resolve_preset(name: &str, system_is_dark: bool) -> PresetSpec {
             accent: (88, 178, 255),
             row_selected_alpha: 0.13,
         },
-        "catppuccin" => PresetSpec {
-            is_dark: true,
-            bg_start: (30, 30, 46),       // Mocha Base
-            bg_end: Some((24, 24, 37)),   // Mocha Mantle
-            border: RgbaColor::new(203, 166, 247, 0.20),
-            text: RgbaColor::new(205, 214, 244, 1.0),
-            subtext: RgbaColor::new(166, 173, 200, 1.0),
-            placeholder: RgbaColor::new(127, 132, 156, 1.0),
-            accent: (203, 166, 247),      // Mocha Mauve
-            row_selected_alpha: 0.16,
-        },
-        "tokyonight" => PresetSpec {
-            is_dark: true,
-            bg_start: (26, 27, 38),
-            bg_end: Some((22, 22, 30)),
-            border: RgbaColor::new(122, 162, 247, 0.20),
-            text: RgbaColor::new(192, 202, 245, 1.0),
-            subtext: RgbaColor::new(139, 149, 191, 1.0),
-            placeholder: RgbaColor::new(100, 110, 150, 1.0),
-            accent: (122, 162, 247),
-            row_selected_alpha: 0.16,
-        },
-        "nord" => PresetSpec {
-            is_dark: true,
-            bg_start: (46, 52, 64),
-            bg_end: Some((36, 41, 51)),
-            border: RgbaColor::new(136, 192, 208, 0.20),
-            text: RgbaColor::new(236, 239, 244, 1.0),
-            subtext: RgbaColor::new(180, 190, 206, 1.0),
-            placeholder: RgbaColor::new(132, 144, 164, 1.0),
-            accent: (136, 192, 208),
-            row_selected_alpha: 0.16,
-        },
-        "rosepine" => PresetSpec {
-            is_dark: true,
-            bg_start: (31, 29, 46),
-            bg_end: Some((25, 23, 36)),
-            border: RgbaColor::new(235, 188, 186, 0.18),
-            text: RgbaColor::new(224, 222, 244, 1.0),
-            subtext: RgbaColor::new(144, 140, 170, 1.0),
-            placeholder: RgbaColor::new(110, 106, 134, 1.0),
-            accent: (235, 188, 186),
-            row_selected_alpha: 0.16,
-        },
         "system" => {
             if system_is_dark {
                 resolve_preset("emerald", true)
@@ -322,6 +330,19 @@ pub fn resolve_preset(name: &str, system_is_dark: bool) -> PresetSpec {
             row_selected_alpha: 0.15,
         },
     }
+}
+
+/// Returns whether the active theme (`mode`) is dark, checking custom `.toml` themes first.
+pub fn resolve_is_dark(
+    mode: &str,
+    custom_themes: &HashMap<String, CustomThemeFile>,
+    system_is_dark: bool,
+) -> bool {
+    let key = mode.trim().to_ascii_lowercase();
+    if let Some(custom) = custom_themes.get(&key) {
+        return custom.is_dark;
+    }
+    resolve_preset(&key, system_is_dark).is_dark
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

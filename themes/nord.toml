@@ -1,0 +1,14 @@
+# Nord — Custom Theme for FOUR
+# Install: copy this file into `%APPDATA%\FOUR\themes\` (run `/theme folder` or `/config themes` in FOUR)
+# Activate: run `/theme nord` inside FOUR
+
+name = "Nord"
+is_dark = true
+
+bg_gradient = ["#2E3440", "#242933"]
+border = "#88C0D033"
+text = "#ECEFF4"
+subtext = "#B4BECE"
+placeholder = "#8490A4"
+accent = "#88C0D0"
+selection_bg = "#88C0D029"

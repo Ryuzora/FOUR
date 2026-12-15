@@ -1,0 +1,14 @@
+# Monokai Pro — Warm Charcoal & Rose-Gold Theme for FOUR
+# Install: copy this file into `%APPDATA%\FOUR\themes\` (run `/theme folder` in FOUR)
+# Activate: run `/theme monokai` inside FOUR
+
+name = "Monokai Pro"
+is_dark = true
+
+bg_gradient = ["#2D2A2E", "#221F22"]
+border = "#FF618836"
+text = "#FCFCFA"
+subtext = "#A59F85"
+placeholder = "#727072"
+accent = "#FF6188"
+selection_bg = "#FF618829"

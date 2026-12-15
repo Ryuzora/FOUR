@@ -66,6 +66,8 @@ pub struct AppState {
     pub caret_visible: bool,
     pub fade_alpha: f32,
     pub browsing_empty: bool,
+    pub preview_theme: Option<String>,
+    was_in_theme_picker: bool,
     pub status_message: Option<String>,
     pub config_error: Option<String>,
     pub config: FourConfig,
@@ -106,6 +108,8 @@ impl Default for AppState {
             caret_visible: true,
             fade_alpha: 1.0,
             browsing_empty: false,
+            preview_theme: None,
+            was_in_theme_picker: false,
             status_message: None,
             config_error: None,
             config: FourConfig::default(),
@@ -135,6 +139,14 @@ impl AppState {
 
     pub fn max_results(&self) -> usize {
         self.config.general.max_results.clamp(1, 16)
+    }
+
+    /// Returns the theme mode that should currently be rendered (live preview if browsing `/theme`,
+    /// otherwise the committed `config.theme.mode`).
+    pub fn effective_theme_mode(&self) -> &str {
+        self.preview_theme
+            .as_deref()
+            .unwrap_or(&self.config.theme.mode)
     }
 
     /// Returns the currently visible slice of results in the scroll viewport.
@@ -232,6 +244,8 @@ impl AppState {
         self.visible = false;
         self.fade_alpha = 1.0;
         self.browsing_empty = false;
+        self.preview_theme = None;
+        self.was_in_theme_picker = false;
         self.status_message = None;
         self.processes.clear();
         self.file_state = FileSearchState::Idle;
@@ -246,6 +260,8 @@ impl AppState {
         self.selected_index = 0;
         self.scroll_offset = 0;
         self.browsing_empty = false;
+        self.preview_theme = None;
+        self.was_in_theme_picker = false;
         self.status_message = None;
     }
 
@@ -275,7 +291,42 @@ impl AppState {
     }
 
     pub fn try_tab_autocomplete(&mut self) -> bool {
-        if let Some(completed) = commands::autocomplete(self.input.text(), &self.engines) {
+        let all_themes = self.config.available_theme_names();
+
+        // Smart autofill & cycling inside the `/theme` picker:
+        if parse_theme_picker_query(self.input.text()).is_some() {
+            let selected_slug = self
+                .selected_result()
+                .and_then(|item| extract_theme_slug(&item.id))
+                .map(str::to_string);
+
+            if let Some(slug) = selected_slug {
+                let target = format!("/theme {slug}");
+                if !self.input.text().trim().eq_ignore_ascii_case(&target) {
+                    self.input.clear();
+                    self.input.insert_str(&target);
+                    self.on_input_changed();
+                    return true;
+                }
+                // Already filled `/theme <slug>` -> Tab cycles to the next available theme!
+                if !all_themes.is_empty() {
+                    let cur_pos = all_themes
+                        .iter()
+                        .position(|t| t.eq_ignore_ascii_case(&slug))
+                        .unwrap_or(0);
+                    let next_slug = &all_themes[(cur_pos + 1) % all_themes.len()];
+                    let next_target = format!("/theme {next_slug}");
+                    self.input.clear();
+                    self.input.insert_str(&next_target);
+                    self.on_input_changed();
+                    return true;
+                }
+            }
+        }
+
+        if let Some(completed) =
+            commands::autocomplete(self.input.text(), &self.engines, &all_themes)
+        {
             self.input.clear();
             self.input.insert_str(&completed);
             self.on_input_changed();
@@ -298,6 +349,7 @@ impl AppState {
             self.selected_index -= 1;
         }
         self.keep_selection_in_viewport();
+        self.sync_theme_preview();
     }
 
     pub fn move_selection_down(&mut self) {
@@ -321,6 +373,7 @@ impl AppState {
         }
         self.selected_index = (self.selected_index + 1) % self.results.len();
         self.keep_selection_in_viewport();
+        self.sync_theme_preview();
     }
 
     /// Mouse-wheel scrolling for either the open OutputPanel or the result list viewport.
@@ -356,6 +409,7 @@ impl AppState {
             } else if self.selected_index >= self.scroll_offset + vis {
                 self.selected_index = self.scroll_offset + vis - 1;
             }
+            self.sync_theme_preview();
             return true;
         }
         false
@@ -366,6 +420,7 @@ impl AppState {
         let abs = self.scroll_offset + visible_row;
         if abs < self.results.len() && abs != self.selected_index {
             self.selected_index = abs;
+            self.sync_theme_preview();
             true
         } else {
             false
@@ -399,6 +454,8 @@ impl AppState {
         if self.attached_image.is_some() {
             let trimmed = self.input.text().trim();
             if trimmed.is_empty() || trimmed.starts_with('/') {
+                self.preview_theme = None;
+                self.was_in_theme_picker = false;
                 let mut cmds: Vec<ResultItem> = commands::query_commands(trimmed, &[])
                     .into_iter()
                     .filter(|item| {
@@ -420,13 +477,19 @@ impl AppState {
             && !self.config.layout.show_results_when_empty
             && !self.browsing_empty
         {
+            self.preview_theme = None;
+            self.was_in_theme_picker = false;
             self.results.clear();
             self.selected_index = 0;
             self.scroll_offset = 0;
             return;
         }
 
-        let route = route_input(self.input.text(), &self.engines);
+        let input_snapshot = self.input.text().to_string();
+        let entering_unfiltered_theme_picker = !self.was_in_theme_picker
+            && matches!(parse_theme_picker_query(&input_snapshot), Some(""));
+
+        let route = route_input(&input_snapshot, &self.engines);
         self.results = match route {
             Route::Shell {
                 shell,
@@ -435,9 +498,13 @@ impl AppState {
             } => self.build_shell_results(shell, elevated, &command),
             Route::AdminApps { query } => self.build_app_results(&query, true),
             Route::Command { raw } => {
-                let mut cmds = commands::query_commands(&raw, &self.engines);
-                cmds.truncate(MAX_STORED_RESULTS);
-                cmds
+                if let Some(filter) = parse_theme_picker_query(&raw) {
+                    self.build_theme_picker_results(filter)
+                } else {
+                    let mut cmds = commands::query_commands(&raw, &self.engines);
+                    cmds.truncate(MAX_STORED_RESULTS);
+                    cmds
+                }
             }
             Route::Calc { expr } => self.build_calc_results(&expr),
             Route::WebSearch { engine, query } => self.build_web_results(&engine, &query),
@@ -447,7 +514,32 @@ impl AppState {
             Route::Default { query } => self.build_default_results(&query),
         };
 
+        if entering_unfiltered_theme_picker {
+            let active = self.config.theme.mode.trim().to_ascii_lowercase();
+            if let Some(pos) = self
+                .results
+                .iter()
+                .position(|it| extract_theme_slug(&it.id) == Some(active.as_str()))
+            {
+                self.selected_index = pos;
+            }
+        }
+
         self.clamp_selection();
+        self.sync_theme_preview();
+    }
+
+    fn sync_theme_preview(&mut self) {
+        if !self.visible || parse_theme_picker_query(self.input.text()).is_none() {
+            self.preview_theme = None;
+            self.was_in_theme_picker = false;
+            return;
+        }
+        self.was_in_theme_picker = true;
+        self.preview_theme = self
+            .selected_result()
+            .and_then(|it| extract_theme_slug(&it.id))
+            .map(str::to_string);
     }
 
     fn clamp_selection(&mut self) {
@@ -455,6 +547,122 @@ impl AppState {
             self.selected_index = 0;
         }
         self.keep_selection_in_viewport();
+    }
+
+    fn build_theme_picker_results(&self, filter: &str) -> Vec<ResultItem> {
+        let q = filter.trim().to_ascii_lowercase();
+        let active = self.config.theme.mode.trim().to_ascii_lowercase();
+        let mut items = Vec::new();
+
+        let builtins = [
+            ("emerald", "FOUR Signature Clover — dark emerald glass preset"),
+            ("dark", "Minimal Slate — neutral dark glass preset"),
+            ("light", "Clean Daylight — crisp light glass preset"),
+            ("system", "Auto Windows 11 — follows OS dark/light mode"),
+        ];
+
+        for (id, desc) in builtins {
+            if !q.is_empty() && !id.contains(&q) && !desc.to_ascii_lowercase().contains(&q) {
+                continue;
+            }
+            let is_active = active == id;
+            let title = if is_active {
+                format!("{id}  (Active)")
+            } else {
+                id.to_string()
+            };
+            let match_indices = substring_utf16_indices(&title, &q);
+            items.push(ResultItem {
+                id: format!("theme:builtin:{id}"),
+                provider_id: "commands",
+                title,
+                subtitle: format!("Built-in preset · {desc}"),
+                icon: IconRef::Builtin("PALETTE"),
+                score: if id == q { 6000 } else { 5000 },
+                match_indices,
+                primary: Action::Custom {
+                    provider: "commands",
+                    payload: format!("/theme {id}"),
+                },
+                secondary: Some(Action::Custom {
+                    provider: "commands",
+                    payload: "/theme folder".to_string(),
+                }),
+                elevated: None,
+            });
+        }
+
+        let mut custom_keys: Vec<&String> = self
+            .config
+            .custom_themes
+            .keys()
+            .filter(|k| !crate::config::schema::BUILTIN_THEMES.contains(&k.as_str()))
+            .collect();
+        custom_keys.sort();
+
+        for key in custom_keys {
+            let Some(ct) = self.config.custom_themes.get(key) else {
+                continue;
+            };
+            if !q.is_empty()
+                && !key.contains(&q)
+                && !ct.name.to_ascii_lowercase().contains(&q)
+            {
+                continue;
+            }
+            let is_active = active == *key;
+            let title = if is_active {
+                format!("{key}  (Active)")
+            } else {
+                key.clone()
+            };
+            let mode_tag = if ct.is_dark { "dark" } else { "light" };
+            let match_indices = substring_utf16_indices(&title, &q);
+            items.push(ResultItem {
+                id: format!("theme:custom:{key}"),
+                provider_id: "commands",
+                title,
+                subtitle: format!(
+                    "{} ({mode_tag}) · themes\\{key}.toml · Shift+Enter open themes folder",
+                    ct.name
+                ),
+                icon: IconRef::Builtin("PALETTE"),
+                score: if key == &q { 5900 } else { 4800 },
+                match_indices,
+                primary: Action::Custom {
+                    provider: "commands",
+                    payload: format!("/theme {key}"),
+                },
+                secondary: Some(Action::Custom {
+                    provider: "commands",
+                    payload: "/theme folder".to_string(),
+                }),
+                elevated: None,
+            });
+        }
+
+        if q.is_empty() || "folder".contains(&q) || "themes".contains(&q) {
+            items.push(ResultItem {
+                id: "theme:open_folder".to_string(),
+                provider_id: "commands",
+                title: "Open Custom Themes Folder".to_string(),
+                subtitle:
+                    "Opens %APPDATA%\\FOUR\\themes\\ — drop any .toml theme file here to install it live"
+                        .to_string(),
+                icon: IconRef::Builtin("DIR"),
+                score: 4000,
+                match_indices: Vec::new(),
+                primary: Action::Custom {
+                    provider: "commands",
+                    payload: "/theme folder".to_string(),
+                },
+                secondary: None,
+                elevated: None,
+            });
+        }
+
+        items.truncate(MAX_STORED_RESULTS);
+        items
     }
 
     fn build_shell_results(
@@ -1047,5 +1255,72 @@ impl AppState {
 
         items.truncate(MAX_STORED_RESULTS);
         items
+    }
+}
+
+/// Returns `Some(filter)` as soon as the user finishes typing `/theme` (even without a space!)
+/// or `/theme <filter>` so the available themes list + live preview appear immediately.
+pub fn parse_theme_picker_query(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim_start();
+    let after_slash = trimmed.strip_prefix('/')?;
+    if after_slash.eq_ignore_ascii_case("theme") {
+        Some("")
+    } else if after_slash.len() >= 6
+        && after_slash[..5].eq_ignore_ascii_case("theme")
+        && after_slash[5..].starts_with(' ')
+    {
+        Some(after_slash[6..].trim())
+    } else {
+        None
+    }
+}
+
+pub fn extract_theme_slug(item_id: &str) -> Option<&str> {
+    item_id
+        .strip_prefix("theme:builtin:")
+        .or_else(|| item_id.strip_prefix("theme:custom:"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::schema::CustomThemeFile;
+
+    #[test]
+    fn theme_command_immediately_lists_themes_previews_and_autofills() {
+        let mut state = AppState::default();
+        state.config.custom_themes.insert(
+            "babypink".to_string(),
+            CustomThemeFile {
+                name: "Baby Pink".to_string(),
+                is_dark: false,
+                ..Default::default()
+            },
+        );
+        state.on_show();
+
+        // Typing `/theme` WITHOUT a trailing space immediately opens all themes!
+        state.input.insert_str("/theme");
+        state.on_input_changed();
+        assert!(state.results.len() >= 5);
+        assert_eq!(state.effective_theme_mode(), "emerald");
+
+        // Moving selection live-previews without mutating saved config.theme.mode:
+        state.move_selection_down();
+        assert_eq!(state.config.theme.mode, "emerald");
+        assert_eq!(state.effective_theme_mode(), "dark");
+
+        // Typing `/theme ba` filters to babypink, live-previews it, and Tab autofills `/theme babypink`:
+        state.input.clear();
+        state.input.insert_str("/theme ba");
+        state.on_input_changed();
+        assert_eq!(state.effective_theme_mode(), "babypink");
+        assert!(state.try_tab_autocomplete());
+        assert_eq!(state.input.text(), "/theme babypink");
+
+        // Clearing / escaping restores saved theme (`emerald`):
+        state.input.clear();
+        state.on_input_changed();
+        assert_eq!(state.effective_theme_mode(), "emerald");
     }
 }

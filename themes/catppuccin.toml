@@ -1,0 +1,14 @@
+# Catppuccin Mocha — Custom Theme for FOUR
+# Install: copy this file into `%APPDATA%\FOUR\themes\` (run `/theme folder` or `/config themes` in FOUR)
+# Activate: run `/theme catppuccin` inside FOUR
+
+name = "Catppuccin Mocha"
+is_dark = true
+
+bg_gradient = ["#1E1E2E", "#181825"]
+border = "#CBA6F733"
+text = "#CDD6F4"
+subtext = "#A6ADC8"
+placeholder = "#7F849C"
+accent = "#CBA6F7"
+selection_bg = "#CBA6F729"

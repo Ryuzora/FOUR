@@ -1,0 +1,14 @@
+# Matcha Cream — Pastel Sage & Ivory Gradient Theme for FOUR
+# Install: copy this file into `%APPDATA%\FOUR\themes\` (run `/theme folder` in FOUR)
+# Activate: run `/theme matcha` inside FOUR
+
+name = "Matcha Cream"
+is_dark = false
+
+bg_gradient = ["#DCF2E4", "#FCFDFB"]
+border = "#3E9B6C3D"
+text = "#1E3027"
+subtext = "#567364"
+placeholder = "#839E90"
+accent = "#2F8F5F"
+selection_bg = "#3E9B6C26"

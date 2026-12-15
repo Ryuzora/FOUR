@@ -1,0 +1,14 @@
+# Gruvbox Dark — Custom Theme for FOUR
+# Install: copy this file into `%APPDATA%\FOUR\themes\` (run `/theme folder` or `/config themes` in FOUR)
+# Activate: run `/theme gruvbox` inside FOUR
+
+name = "Gruvbox Dark"
+is_dark = true
+
+bg_gradient = ["#282828", "#1D2021"]
+border = "#FE801933"
+text = "#EBDBB2"
+subtext = "#BDAE93"
+placeholder = "#928374"
+accent = "#FE8019"
+selection_bg = "#FE801929"

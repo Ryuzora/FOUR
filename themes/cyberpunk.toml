@@ -1,0 +1,14 @@
+# Cyberpunk Neon — Midnight Violet & Neon Pink Theme for FOUR
+# Install: copy this file into `%APPDATA%\FOUR\themes\` (run `/theme folder` in FOUR)
+# Activate: run `/theme cyberpunk` inside FOUR
+
+name = "Cyberpunk Neon"
+is_dark = true
+
+bg_gradient = ["#160F29", "#0A0C16"]
+border = "#FF2E9740"
+text = "#F5EEFF"
+subtext = "#A79CC7"
+placeholder = "#736896"
+accent = "#FF2E97"
+selection_bg = "#FF2E972B"

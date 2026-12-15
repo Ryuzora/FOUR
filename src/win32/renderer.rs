@@ -19,11 +19,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap1,
-    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
@@ -58,7 +58,8 @@ use windows_numerics::Vector2;
 
 use crate::app::AppState;
 use crate::config::schema::{
-    RgbaColor, ThemeConfig, parse_hex_rgb, parse_hex_rgba, resolve_preset,
+    CustomThemeFile, RgbaColor, ThemeColorOverrides, ThemeConfig, parse_hex_rgb, parse_hex_rgba,
+    resolve_preset,
 };
 use crate::core::IconRef;
 use crate::logger;
@@ -166,8 +167,40 @@ struct Palette {
 }
 
 impl Palette {
-    fn from_theme(theme: &ThemeConfig) -> Self {
-        let preset = resolve_preset(&theme.mode, autostart::is_system_dark_mode());
+    fn from_theme(
+        theme: &ThemeConfig,
+        custom_themes: &HashMap<String, CustomThemeFile>,
+    ) -> Self {
+        Self::from_theme_with_mode(theme, &theme.mode, custom_themes)
+    }
+
+    fn from_theme_with_mode(
+        theme: &ThemeConfig,
+        mode_override: &str,
+        custom_themes: &HashMap<String, CustomThemeFile>,
+    ) -> Self {
+        let sys_dark = autostart::is_system_dark_mode();
+        let mode_key = mode_override.trim().to_ascii_lowercase();
+
+        let (preset, colors) = if let Some(custom) = custom_themes.get(&mode_key) {
+            let base = resolve_preset(if custom.is_dark { "dark" } else { "light" }, sys_dark);
+            let file_c = custom.merged_colors();
+            let u = &theme.colors;
+            // Layer: user's config.toml [theme.colors] > custom theme .toml > dark/light base
+            let layered = ThemeColorOverrides {
+                bg: u.bg.clone().or(file_c.bg),
+                bg_gradient: u.bg_gradient.clone().or(file_c.bg_gradient),
+                border: u.border.clone().or(file_c.border),
+                text: u.text.clone().or(file_c.text),
+                subtext: u.subtext.clone().or(file_c.subtext),
+                placeholder: u.placeholder.clone().or(file_c.placeholder),
+                accent: u.accent.clone().or(file_c.accent),
+                selection_bg: u.selection_bg.clone().or(file_c.selection_bg),
+            };
+            (base, layered)
+        } else {
+            (resolve_preset(&mode_key, sys_dark), theme.colors.clone())
+        };
 
         let base_alpha = if theme.backdrop.eq_ignore_ascii_case("solid") {
             theme.opacity.max(0.95)
@@ -175,13 +208,8 @@ impl Palette {
             theme.opacity
         };
 
-        // Resolve accent RGB: [theme.colors].accent > [theme].accent > preset.accent
-        let (ar, ag, ab) = if let Some(c) = theme
-            .colors
-            .accent
-            .as_deref()
-            .and_then(parse_hex_rgba)
-        {
+        // Resolve accent RGB: effective colors.accent > [theme].accent > preset.accent
+        let (ar, ag, ab) = if let Some(c) = colors.accent.as_deref().and_then(parse_hex_rgba) {
             (c.r, c.g, c.b)
         } else if theme.accent.eq_ignore_ascii_case("system") {
             autostart::system_accent_rgb().unwrap_or(preset.accent)
@@ -192,14 +220,26 @@ impl Palette {
         };
 
         // Resolve background solid or 2-stop diagonal gradient
-        let (bg_start, bg_end) = if let Some(ref grad) = theme.colors.bg_gradient {
-            let s = parse_bg_hex(&grad[0], base_alpha)
-                .unwrap_or_else(|| rgba(preset.bg_start.0, preset.bg_start.1, preset.bg_start.2, base_alpha));
+        let (bg_start, bg_end) = if let Some(ref grad) = colors.bg_gradient {
+            let s = parse_bg_hex(&grad[0], base_alpha).unwrap_or_else(|| {
+                rgba(
+                    preset.bg_start.0,
+                    preset.bg_start.1,
+                    preset.bg_start.2,
+                    base_alpha,
+                )
+            });
             let e = parse_bg_hex(&grad[1], base_alpha);
             (s, e)
-        } else if let Some(ref bg_hex) = theme.colors.bg {
-            let s = parse_bg_hex(bg_hex, base_alpha)
-                .unwrap_or_else(|| rgba(preset.bg_start.0, preset.bg_start.1, preset.bg_start.2, base_alpha));
+        } else if let Some(ref bg_hex) = colors.bg {
+            let s = parse_bg_hex(bg_hex, base_alpha).unwrap_or_else(|| {
+                rgba(
+                    preset.bg_start.0,
+                    preset.bg_start.1,
+                    preset.bg_start.2,
+                    base_alpha,
+                )
+            });
             (s, None)
         } else {
             let s = rgba(
@@ -208,47 +248,40 @@ impl Palette {
                 preset.bg_start.2,
                 base_alpha,
             );
-            let e = preset
-                .bg_end
-                .map(|(r, g, b)| rgba(r, g, b, base_alpha));
+            let e = preset.bg_end.map(|(r, g, b)| rgba(r, g, b, base_alpha));
             (s, e)
         };
 
         let border = to_d2d(
-            theme
-                .colors
+            colors
                 .border
                 .as_deref()
                 .and_then(parse_hex_rgba)
                 .unwrap_or(preset.border),
         );
         let text_primary = to_d2d(
-            theme
-                .colors
+            colors
                 .text
                 .as_deref()
                 .and_then(parse_hex_rgba)
                 .unwrap_or(preset.text),
         );
         let text_secondary = to_d2d(
-            theme
-                .colors
+            colors
                 .subtext
                 .as_deref()
                 .and_then(parse_hex_rgba)
                 .unwrap_or(preset.subtext),
         );
         let text_placeholder = to_d2d(
-            theme
-                .colors
+            colors
                 .placeholder
                 .as_deref()
                 .and_then(parse_hex_rgba)
                 .unwrap_or(preset.placeholder),
         );
 
-        let custom_sel = theme
-            .colors
+        let custom_sel = colors
             .selection_bg
             .as_deref()
             .and_then(parse_hex_rgba)
@@ -498,7 +531,7 @@ impl Renderer {
                 phys_width,
                 phys_height,
                 dpi,
-                palette: Palette::from_theme(&ThemeConfig::default()),
+                palette: Palette::from_theme(&ThemeConfig::default(), &HashMap::new()),
                 icon_cache: HashMap::new(),
                 logo_bitmap: None,
             };
@@ -508,8 +541,12 @@ impl Renderer {
         }
     }
 
-    pub fn apply_theme(&mut self, theme: &ThemeConfig) {
-        self.palette = Palette::from_theme(theme);
+    pub fn apply_theme(
+        &mut self,
+        theme: &ThemeConfig,
+        custom_themes: &HashMap<String, CustomThemeFile>,
+    ) {
+        self.palette = Palette::from_theme(theme, custom_themes);
         // Rebuild text formats if font settings changed.
         // SAFETY: DirectWrite CreateTextFormat on our valid factory.
         unsafe {
@@ -566,6 +603,16 @@ impl Renderer {
                 self.fmt_mono = f;
             }
         }
+    }
+
+    /// Lightweight instant palette switch used for live `/theme` preview (zero font allocations).
+    pub fn set_palette_mode(
+        &mut self,
+        theme: &ThemeConfig,
+        mode_override: &str,
+        custom_themes: &HashMap<String, CustomThemeFile>,
+    ) {
+        self.palette = Palette::from_theme_with_mode(theme, mode_override, custom_themes);
     }
 
     /// Converts a mouse click X coordinate (in logical DIPs) inside the search bar
@@ -1171,6 +1218,101 @@ impl Renderer {
         }
     }
 
+    /// Draws a live mini color-swatch preview tile (diagonal bg gradient + border + accent dot)
+    /// for each theme row in the `/theme` picker.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_theme_swatch(
+        &self,
+        theme_slug: &str,
+        icon_left: f32,
+        row_y: f32,
+        row_h: f32,
+        icon_sz: f32,
+        state: &AppState,
+        fade: f32,
+    ) -> Result<(), String> {
+        unsafe {
+            let ctx = &self.d2d_context;
+            let sw = Palette::from_theme_with_mode(
+                &state.config.theme,
+                theme_slug,
+                &state.config.custom_themes,
+            );
+            let box_sz = (icon_sz + 4.0).min(row_h - 8.0);
+            let bt = row_y + (row_h - box_sz) * 0.5;
+            let bl = icon_left + (icon_sz - box_sz) * 0.5;
+            let tile = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: bl,
+                    top: bt,
+                    right: bl + box_sz,
+                    bottom: bt + box_sz,
+                },
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+
+            let mut c0 = sw.bg_start;
+            c0.a = 0.96;
+            if let Some(mut c1) = sw.bg_end {
+                c1.a = 0.96;
+                let rt: ID2D1RenderTarget = ctx
+                    .cast()
+                    .map_err(|e| format!("Cast ID2D1RenderTarget failed: {e}"))?;
+                let stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: scale_alpha(c0, fade),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: scale_alpha(c1, fade),
+                    },
+                ];
+                let stop_col = rt
+                    .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                    .map_err(|e| format!("Swatch stop collection failed: {e}"))?;
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { x: bl, y: bt },
+                    endPoint: Vector2 {
+                        x: bl + box_sz,
+                        y: bt + box_sz,
+                    },
+                };
+                let grad = ctx
+                    .CreateLinearGradientBrush(&props, None, &stop_col)
+                    .map_err(|e| format!("Swatch gradient brush failed: {e}"))?;
+                ctx.FillRoundedRectangle(&tile, &grad);
+            } else {
+                let bg_b = self.make_brush(c0, fade)?;
+                ctx.FillRoundedRectangle(&tile, &bg_b);
+            }
+
+            let mut rim_col = sw.accent;
+            rim_col.a = 0.52;
+            let rim_brush = self.make_brush(rim_col, fade)?;
+            ctx.DrawRoundedRectangle(&tile, &rim_brush, 1.2, None);
+
+            // Accent color dot in center + subtle text-color ring
+            let cx = bl + box_sz * 0.5;
+            let cy = bt + box_sz * 0.5;
+            let dot_r = (box_sz * 0.21).clamp(4.5, 7.5);
+            let dot = D2D1_ELLIPSE {
+                point: Vector2 { x: cx, y: cy },
+                radiusX: dot_r,
+                radiusY: dot_r,
+            };
+            let acc_brush = self.make_brush(sw.accent, fade)?;
+            ctx.FillEllipse(&dot, &acc_brush);
+
+            let mut ring_col = sw.text_primary;
+            ring_col.a = 0.45;
+            let ring_brush = self.make_brush(ring_col, fade)?;
+            ctx.DrawEllipse(&dot, &ring_brush, 1.0, None);
+        }
+        Ok(())
+    }
+
     unsafe fn draw_results(
         &self,
         width: f32,
@@ -1274,72 +1416,84 @@ impl Renderer {
                     pill_margin + 16.0
                 } else {
                     if !drew_bitmap && badge_mode != "none" {
-                        let tag = match &item.icon {
-                            IconRef::Builtin(label) => *label,
-                            IconRef::App { .. } => "APP",
-                            IconRef::None => "SPARK",
-                        };
-
-                        if badge_mode == "text" {
-                            let pill_w = (icon_sz + 8.0).max(34.0);
-                            let pill_h = (icon_sz + 2.0).min(row_h - 10.0);
-                            let pt = y + (row_h - pill_h) * 0.5;
-                            let icon_pill = D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: icon_left - 2.0,
-                                    top: pt,
-                                    right: icon_left - 2.0 + pill_w,
-                                    bottom: pt + pill_h,
-                                },
-                                radiusX: 7.0,
-                                radiusY: 7.0,
-                            };
-                            ctx.FillRoundedRectangle(&icon_pill, &badge_bg);
-                            let badge_w = to_wide_null(tag);
-                            ctx.DrawText(
-                                &badge_w[..badge_w.len() - 1],
-                                &self.fmt_badge,
-                                &icon_pill.rect,
-                                &badge_text,
-                                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                DWRITE_MEASURING_MODE_NATURAL,
-                            );
+                        if let Some(theme_slug) = crate::app::extract_theme_slug(&item.id) {
+                            self.draw_theme_swatch(
+                                theme_slug,
+                                icon_left,
+                                y,
+                                row_h,
+                                icon_sz,
+                                state,
+                                fade,
+                            )?;
                         } else {
-                            // Crisp native Direct2D Lucide vector icon inside a soft squircle container
-                            let box_sz = (icon_sz + 4.0).min(row_h - 8.0);
-                            let bt = y + (row_h - box_sz) * 0.5;
-                            let bl = icon_left + (icon_sz - box_sz) * 0.5;
-                            let container = D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: bl,
-                                    top: bt,
-                                    right: bl + box_sz,
-                                    bottom: bt + box_sz,
-                                },
-                                radiusX: 8.0,
-                                radiusY: 8.0,
+                            let tag = match &item.icon {
+                                IconRef::Builtin(label) => *label,
+                                IconRef::App { .. } => "APP",
+                                IconRef::None => "SPARK",
                             };
-                            ctx.FillRoundedRectangle(&container, &badge_bg);
 
-                            let inset = (box_sz * 0.19).clamp(4.5, 7.0);
-                            let vec_bounds = D2D_RECT_F {
-                                left: bl + inset,
-                                top: bt + inset,
-                                right: bl + box_sz - inset,
-                                bottom: bt + box_sz - inset,
-                            };
-                            let icon_brush = if is_selected {
-                                &accent_brush
+                            if badge_mode == "text" {
+                                let pill_w = (icon_sz + 8.0).max(34.0);
+                                let pill_h = (icon_sz + 2.0).min(row_h - 10.0);
+                                let pt = y + (row_h - pill_h) * 0.5;
+                                let icon_pill = D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: icon_left - 2.0,
+                                        top: pt,
+                                        right: icon_left - 2.0 + pill_w,
+                                        bottom: pt + pill_h,
+                                    },
+                                    radiusX: 7.0,
+                                    radiusY: 7.0,
+                                };
+                                ctx.FillRoundedRectangle(&icon_pill, &badge_bg);
+                                let badge_w = to_wide_null(tag);
+                                ctx.DrawText(
+                                    &badge_w[..badge_w.len() - 1],
+                                    &self.fmt_badge,
+                                    &icon_pill.rect,
+                                    &badge_text,
+                                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                                    DWRITE_MEASURING_MODE_NATURAL,
+                                );
                             } else {
-                                &sub_brush
-                            };
-                            icons::draw_lucide_icon(
-                                ctx,
-                                tag,
-                                vec_bounds,
-                                icon_brush,
-                                self.stroke_style.as_ref(),
-                            );
+                                // Crisp native Direct2D Lucide vector icon inside a soft squircle container
+                                let box_sz = (icon_sz + 4.0).min(row_h - 8.0);
+                                let bt = y + (row_h - box_sz) * 0.5;
+                                let bl = icon_left + (icon_sz - box_sz) * 0.5;
+                                let container = D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: bl,
+                                        top: bt,
+                                        right: bl + box_sz,
+                                        bottom: bt + box_sz,
+                                    },
+                                    radiusX: 8.0,
+                                    radiusY: 8.0,
+                                };
+                                ctx.FillRoundedRectangle(&container, &badge_bg);
+
+                                let inset = (box_sz * 0.19).clamp(4.5, 7.0);
+                                let vec_bounds = D2D_RECT_F {
+                                    left: bl + inset,
+                                    top: bt + inset,
+                                    right: bl + box_sz - inset,
+                                    bottom: bt + box_sz - inset,
+                                };
+                                let icon_brush = if is_selected {
+                                    &accent_brush
+                                } else {
+                                    &sub_brush
+                                };
+                                icons::draw_lucide_icon(
+                                    ctx,
+                                    tag,
+                                    vec_bounds,
+                                    icon_brush,
+                                    self.stroke_style.as_ref(),
+                                );
+                            }
                         }
                     }
                     icon_left + icon_sz + 14.0

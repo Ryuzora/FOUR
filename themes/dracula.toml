@@ -1,0 +1,14 @@
+# Dracula — Custom Theme for FOUR
+# Install: copy this file into `%APPDATA%\FOUR\themes\` (run `/theme folder` or `/config themes` in FOUR)
+# Activate: run `/theme dracula` inside FOUR
+
+name = "Dracula"
+is_dark = true
+
+bg_gradient = ["#282A36", "#1E1F29"]
+border = "#BD93F933"
+text = "#F8F8F2"
+subtext = "#B6B9CE"
+placeholder = "#727FA8"
+accent = "#BD93F9"
+selection_bg = "#BD93F92B"

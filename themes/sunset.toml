@@ -1,0 +1,14 @@
+# Sunset Glow — Warm Twilight Plum & Coral Theme for FOUR
+# Install: copy this file into `%APPDATA%\FOUR\themes\` (run `/theme folder` in FOUR)
+# Activate: run `/theme sunset` inside FOUR
+
+name = "Sunset Glow"
+is_dark = true
+
+bg_gradient = ["#2A1728", "#161321"]
+border = "#FF866E38"
+text = "#FCEEE9"
+subtext = "#C4A3A8"
+placeholder = "#8E7078"
+accent = "#FF7E6B"
+selection_bg = "#FF7E6B29"

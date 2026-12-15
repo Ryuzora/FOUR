@@ -1,0 +1,14 @@
+# Everforest Dark — Custom Theme for FOUR
+# Install: copy this file into `%APPDATA%\FOUR\themes\` (run `/theme folder` or `/config themes` in FOUR)
+# Activate: run `/theme everforest` inside FOUR
+
+name = "Everforest Dark"
+is_dark = true
+
+bg_gradient = ["#272E33", "#1E2326"]
+border = "#A7C08033"
+text = "#D3C6AA"
+subtext = "#9DA9A0"
+placeholder = "#7A8478"
+accent = "#A7C080"
+selection_bg = "#A7C08029"

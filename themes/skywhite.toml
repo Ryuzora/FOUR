@@ -1,0 +1,14 @@
+# Sky & Cloud — Pastel Sky Blue & White Gradient Theme for FOUR
+# Install: copy this file into `%APPDATA%\FOUR\themes\` (run `/theme folder` in FOUR)
+# Activate: run `/theme skywhite` inside FOUR
+
+name = "Sky & Cloud"
+is_dark = false
+
+bg_gradient = ["#D8EEFF", "#FFFFFF"]
+border = "#38BDF842"
+text = "#18283B"
+subtext = "#546E8A"
+placeholder = "#829AB3"
+accent = "#1D8FE1"
+selection_bg = "#38BDF829"

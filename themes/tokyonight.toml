@@ -1,0 +1,14 @@
+# Tokyo Night — Custom Theme for FOUR
+# Install: copy this file into `%APPDATA%\FOUR\themes\` (run `/theme folder` or `/config themes` in FOUR)
+# Activate: run `/theme tokyonight` inside FOUR
+
+name = "Tokyo Night"
+is_dark = true
+
+bg_gradient = ["#1A1B26", "#16161E"]
+border = "#7AA2F733"
+text = "#C0CAF5"
+subtext = "#8B95BF"
+placeholder = "#646E96"
+accent = "#7AA2F7"
+selection_bg = "#7AA2F729"

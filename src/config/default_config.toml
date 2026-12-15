@@ -26,8 +26,9 @@ badge_style = "icons"          # "icons" (Lucide vector icons) | "text" | "none"
 animate_show = true            # Crisp ~80 ms fade-in when summoned (0 idle CPU)
 
 [theme]
-# Built-in presets: "emerald" | "dark" | "catppuccin" | "tokyonight" | "nord" | "rosepine" | "light" | "system"
-# Running `/theme <preset>` inside FOUR updates this automatically!
+# Built-in presets: "emerald" | "dark" | "light" | "system"
+# Custom themes: drop any `<name>.toml` file into `%APPDATA%\FOUR\themes\` (run `/config themes`)
+# and activate it with `/theme <name>`!
 mode = "emerald"
 backdrop = "mica"              # "mica" | "acrylic" | "solid"
 font_ui = "Segoe UI Variable"

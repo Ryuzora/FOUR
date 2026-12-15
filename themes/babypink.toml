@@ -1,0 +1,14 @@
+# Baby Pink — Pastel Pink & White Gradient Theme for FOUR
+# Install: copy this file into `%APPDATA%\FOUR\themes\` (run `/theme folder` in FOUR)
+# Activate: run `/theme babypink` inside FOUR
+
+name = "Baby Pink"
+is_dark = false
+
+bg_gradient = ["#FFD6E8", "#FFFFFF"]
+border = "#F472B645"
+text = "#381F2D"
+subtext = "#7D5268"
+placeholder = "#A67C92"
+accent = "#E84A8A"
+selection_bg = "#F472B62B"

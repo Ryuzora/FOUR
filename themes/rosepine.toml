@@ -1,0 +1,14 @@
+# Rosé Pine — Custom Theme for FOUR
+# Install: copy this file into `%APPDATA%\FOUR\themes\` (run `/theme folder` or `/config themes` in FOUR)
+# Activate: run `/theme rosepine` inside FOUR
+
+name = "Rosé Pine"
+is_dark = true
+
+bg_gradient = ["#1F1D2E", "#191724"]
+border = "#EBBCBA2E"
+text = "#E0DEF4"
+subtext = "#908CAA"
+placeholder = "#6E6A86"
+accent = "#EBBCBA"
+selection_bg = "#EBBCBA29"

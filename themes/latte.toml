@@ -1,0 +1,14 @@
+# Catppuccin Latte (Light) — Custom Theme for FOUR
+# Install: copy this file into `%APPDATA%\FOUR\themes\` (run `/theme folder` or `/config themes` in FOUR)
+# Activate: run `/theme latte` inside FOUR
+
+name = "Catppuccin Latte"
+is_dark = false
+
+bg_gradient = ["#EFF1F5", "#E6E9EF"]
+border = "#8839EF26"
+text = "#4C4F69"
+subtext = "#6C6F85"
+placeholder = "#8C8FA1"
+accent = "#8839EF"
+selection_bg = "#8839EF20"

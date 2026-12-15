@@ -1,6 +1,6 @@
 [package]
 name = "four"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 license = "MIT"
 description = "Ultra-light smart keyboard launcher for Windows 11"

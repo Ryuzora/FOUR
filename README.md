@@ -27,7 +27,7 @@ Built with native Win32, Direct2D, DirectWrite, DirectComposition, and Windows 1
 
 - **Zero-idle-CPU architecture:** Event-driven `GetMessageW` loop, Windows EcoQoS (Efficiency Mode) enabled whenever hidden, zero background render loops, zero polling, and low-power integrated GPU selection (never wakes discrete laptop GPUs).
 - **Modern translucent glass UI (v1.1):** Compact floating search bar on summon (`Down` expands your top frecency apps), 2-stop diagonal gradients over Mica/Acrylic, crisp `1px` specular glass border, ~80 ms fade-in, native Direct2D **Lucide vector icons**, fuzzy **matched-character highlighting**, and styled **keycap pills**.
-- **8 built-in theme presets + deep TOML customization (v1.1):** Switch and auto-save themes live with `/theme` (`emerald`, `dark`, `catppuccin`, `tokyonight`, `nord`, `rosepine`, `light`, `system`), customize `[layout]` dimensions/offset/badges/footer, or override any `#RRGGBB` / `#RRGGBBAA` color and `bg_gradient` under `[theme.colors]`.
+- **4 built-in presets + custom `.toml` themes with live preview:** Built-in `emerald`, `dark`, `light`, and `system` presets, plus drop-in custom `.toml` theme files in `%APPDATA%\FOUR\themes\` (browse 14 ready-made themes in [`themes/`](themes) or create your own!). Typing `/theme` immediately shows every available theme with color-swatch tiles, live full-window preview as you hover/arrow through them, and `Tab` autofill.
 - **Full mouse & smooth scrolling (v1.1):** Mouse wheel and `PageUp`/`PageDown` scroll cleanly through up to 64 results and long inline command outputs (`> ipconfig /all`, `/help`), hover highlights rows without fighting a stationary cursor, clicking inside the search bar places the caret, and `Click` / `Shift+Click` / `Ctrl+Shift+Click` trigger primary, secondary, and Administrator actions.
 - **Smart fuzzy app search:** Indexes both Start Menu (`.lnk`) and Microsoft Store / UWP apps (`FOLDERID_AppsFolder`), supports initials (`vsc` → Visual Studio Code), typo tolerance (`chorme` → Chrome), custom aliases, frecency, and learned query picks.
 - **First-class shell execution:** `>` (cmd) and `>>` (PowerShell) run hidden with scrollable inline output inside FOUR (`Enter`) or open in Windows Terminal (`Shift+Enter`), plus `!>` / `!>>` / `! ` for elevated Administrator UAC execution.
@@ -86,8 +86,8 @@ Built with native Win32, Direct2D, DirectWrite, DirectComposition, and Windows 1
 | `/ocr` | — | Offline English/Indonesian text extraction from pasted image |
 | `/save [name] [--dir <path>]` | `/s` | Save pasted image as PNG to `%USERPROFILE%\Pictures\FOUR\` |
 | `/copy` | — | Copy attached image back to clipboard |
-| `/config [folder]` | `/cfg` | Open `%APPDATA%\FOUR\config.toml` (or its folder) |
-| `/theme <preset>` | — | Switch & auto-save theme (`emerald`, `dark`, `catppuccin`, `tokyonight`, `nord`, `rosepine`, `light`, `system`) |
+| `/config [folder\|themes]` | `/cfg` | Open `%APPDATA%\FOUR\config.toml` (or `folder` / `themes` directory) |
+| `/theme [<name>\|folder]` | — | Instant theme list with color swatches, live full-window preview, & `Tab` autofill (`Enter` saves) |
 | `/autostart [on\|off]` | — | Toggle starting FOUR on Windows login (blank = toggle) |
 | `/vol [0-100\|+10\|-10]` | `/volume` | Check or adjust Windows speaker volume |
 | `/mute [on\|off]` | — | Toggle or set speaker mute (blank = toggle) |
@@ -120,16 +120,40 @@ badge_style = "icons"           # "icons" (Lucide vector icons) | "text" | "none
 animate_show = true             # Crisp ~80 ms fade-in on summon (0% idle CPU)
 
 [theme]
-mode = "emerald"                # "emerald" | "dark" | "catppuccin" | "tokyonight" | "nord" | "rosepine" | "light" | "system"
+mode = "emerald"                # Built-in ("emerald" | "dark" | "light" | "system") or any `<name>` from themes\<name>.toml
 backdrop = "mica"               # "mica" | "acrylic" | "solid"
 accent = "preset"               # "preset" | "system" | "#10B981"
 opacity = 0.88                  # Surface alpha (0.40 .. 1.00)
 
 [theme.colors]
-# Optional per-slot hex overrides (#RRGGBB or #RRGGBBAA) applied on top of any preset:
+# Optional per-slot hex overrides (#RRGGBB or #RRGGBBAA) applied on top of any theme:
 # bg_gradient = ["#141D1B", "#11141C"]
 # border = "#34D39933"
 # accent = "#2AD094"
+```
+
+### Custom Theme Files (`themes/*.toml`)
+
+FOUR comes with **4 built-in presets** (`emerald`, `dark`, `light`, `system`) and supports standalone `.toml` theme files so you can install community themes or create your own:
+
+1. Browse 14 ready-made themes in the [**`themes/`**](themes) folder of this repository:
+   - **Pastel & Light Gradients:** `babypink` (baby pink → white), `skywhite` (pastel sky → white), `matcha` (matcha sage → ivory), `latte` (Catppuccin Latte)
+   - **Dark & Neon Gradients:** `catppuccin`, `tokyonight`, `nord`, `rosepine`, `dracula`, `gruvbox`, `everforest`, `cyberpunk`, `sunset`, `monokai`
+2. Run **`/theme folder`** (or **`/config themes`**) inside FOUR to open `%APPDATA%\FOUR\themes\`.
+3. Drop any `<name>.toml` file into that folder — type **`/theme`** inside FOUR to see its color swatch, arrow/hover over it for an instant **live full-window preview**, press `Tab` to autofill, and press `Enter` to save (or `Esc` to revert)!
+
+Creating your own theme (`%APPDATA%\FOUR\themes\mytheme.toml`) is just a few lines:
+
+```toml
+name = "My Custom Theme"
+is_dark = true
+bg_gradient = ["#1A1B26", "#16161E"] # or `bg = "#1A1B26"` for a solid surface
+border = "#7AA2F733"
+text = "#C0CAF5"
+subtext = "#8B95BF"
+placeholder = "#646E96"
+accent = "#7AA2F7"
+selection_bg = "#7AA2F729"
 ```
 
 To enable in-app `/update` for a fork, set `update_repo = "your-username/FOUR"` under `[general]` (defaults to `Ryuzora/FOUR`).
